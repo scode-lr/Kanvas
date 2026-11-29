@@ -3589,6 +3589,245 @@ class AutomationTests(TempBoard):
         self.assertTrue(any("disk full" in x for x in texts))
         self.assertTrue(any("daily budget" in x for x in texts))
 
+    # --- Ollama: single-shot roles on a local model, the brain gate, failure summaries and the benchmark (OPS-22) ---
+
+    def fake_ollama(self, answers, delay=0.0):
+        """An Ollama server on a free port that answers /api/chat with `answers` in turn (a dict, or an int HTTP error
+        with a message). Returns (url, the requests it got, the most requests it served at once)."""
+        got, busy, peak = [], [0], [0]
+        lock = threading.Lock()
+        queue = list(answers)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                with lock:
+                    got.append(body)
+                    busy[0] += 1
+                    peak[0] = max(peak[0], busy[0])
+                    answer = queue.pop(0) if len(queue) > 1 else queue[0]
+                time.sleep(delay)
+                with lock:
+                    busy[0] -= 1
+                if isinstance(answer, tuple):
+                    data = json.dumps({"error": answer[1]}).encode("utf-8")
+                    self.send_response(answer[0])
+                else:
+                    data = json.dumps(answer).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}", got, peak
+
+    def ollama_answer(self, content, **extra):
+        return {"message": {"role": "assistant", "content": content}, "prompt_eval_count": 120, "eval_count": 30, **extra}
+
+    def ollama_board(self, url, **automation):
+        front, brain = os.path.join(self.dir, "front"), os.path.join(self.dir, "brain")
+        os.makedirs(front, exist_ok=True)
+        os.makedirs(brain, exist_ok=True)
+        with open(os.path.join(brain, "README.md"), "w", encoding="utf-8") as f:
+            f.write("# Brain\n- modules/news.md\n")
+        board = self.automated_board(front)
+        board["automation"]["repositories"].append({"id": "brain", "name": "Brain", "path": brain, "base": "HEAD"})
+        board["automation"]["brain"] = False
+        board["automation"]["agents"] = {name: {"engine": "ollama", "model": "qwen3:4b", "ollama_url": url}
+                                         for name in ("gate", "summary")}
+        board["automation"].update(automation)
+        return board
+
+    def test_a_role_on_ollama_needs_a_model_and_cannot_run_as_an_agent(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        for bad in ({"engine": "gpt"}, {"engine": "ollama"}, {"engine": "ollama", "model": "qwen3:4b", "options": 3},
+                    {"engine": "ollama", "model": "qwen3:4b", "ollama_url": "ftp://x"}):
+            board["automation"]["agents"] = {"local": bad}
+            with self.assertRaises(kanvas.KanvasError):
+                kanvas.automation_config(board, self.path)
+        board["automation"]["agents"] = {"implementer": {"engine": "ollama", "model": "qwen3:4b"}}
+        config = kanvas.automation_config(board, self.path)
+        with self.assertRaises(kanvas.KanvasError) as caught:
+            kanvas.claude_command(config, self.fake_worktrees(repo), config["agents"]["implementer"])
+        self.assertIn("no tools", str(caught.exception))
+        self.assertEqual(config["agents"]["gate"]["model"], "haiku")
+        self.assertFalse(config["brain_gate"])
+        self.assertFalse(config["explain_failures"])
+
+    def test_ask_model_on_ollama_sends_one_plain_request_and_logs_it_for_usage(self):
+        url, got, _ = self.fake_ollama([self.ollama_answer("<think>hmm</think>{\"update\": false, \"reason\": \"tests only\", \"facts\": []}")])
+        config = kanvas.automation_config(self.ollama_board(url), self.path)
+        log = os.path.join(config["runs"], "dv-02-r1-gate.jsonl")
+        text, data, _ = kanvas.ask_model(config, "gate", "Decide", log, kanvas.GATE_SCHEMA)
+        self.assertEqual(data, {"update": False, "reason": "tests only", "facts": []})
+        self.assertNotIn("think>", text)
+        sent = got[0]
+        self.assertEqual((sent["model"], sent["stream"], sent["think"], sent["options"]["temperature"]), ("qwen3:4b", False, False, 0))
+        self.assertEqual(sent["format"], kanvas.GATE_SCHEMA)
+        self.assertEqual(sent["messages"], [{"role": "user", "content": "Decide"}])
+        result = kanvas.read_result(log)
+        self.assertEqual((result["total_cost_usd"], result["usage"]["output_tokens"]), (0, 30))
+        rows = kanvas.usage_runs(kanvas.load_board(self.path) if os.path.exists(self.path) else self.board(), config)
+        self.assertEqual([(r["task"], r["agent"], r["model"], r["cost"]) for r in rows], [("DV-02", "gate", "ollama:qwen3:4b", 0.0)])
+
+    def test_a_model_that_cannot_think_is_asked_again_without_it(self):
+        url, got, _ = self.fake_ollama([(400, "\"qwen2.5-coder:7b\" does not support thinking"), self.ollama_answer("fine")])
+        config = kanvas.automation_config(self.ollama_board(url), self.path)
+        text, _, _ = kanvas.ask_model(config, "summary", "Explain", os.path.join(config["runs"], "x-r1-summary.jsonl"))
+        self.assertEqual(text, "fine")
+        self.assertEqual(["think" in g for g in got], [True, False])
+
+    def test_ollama_down_is_a_clear_error_and_still_leaves_a_log(self):
+        config = kanvas.automation_config(self.ollama_board("http://127.0.0.1:9"), self.path)
+        log = os.path.join(config["runs"], "x-r1-gate.jsonl")
+        with self.assertRaises(kanvas.KanvasError) as caught:
+            kanvas.ask_model(config, "gate", "Decide", log, kanvas.GATE_SCHEMA)
+        self.assertIn("did not answer", str(caught.exception))
+        self.assertTrue(kanvas.read_result(log)["is_error"])
+
+    def test_local_inferences_run_one_at_a_time(self):
+        url, _, peak = self.fake_ollama([self.ollama_answer("ok")], delay=0.3)
+        config = kanvas.automation_config(self.ollama_board(url), self.path)
+        threads = [threading.Thread(target=kanvas.ask_model, args=(config, "summary", "x", os.path.join(config["runs"], f"t{i}.jsonl")))
+                   for i in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(peak[0], 1)
+
+    def gated_board(self, url, **run):
+        board = self.ollama_board(url, brain_gate=True)
+        task = kanvas.find_task(board, "DV-02")
+        task["state"] = "done"
+        task["work"]["automation"] = {"status": "completed", "round": 1, "summary": "Restyled the city filter", **run}
+        write_board(self.path, board)
+        config = kanvas.automation_config(board, self.path)
+        os.makedirs(config["runs"], exist_ok=True)
+        with open(kanvas.changes_path(config, "DV-02"), "w", encoding="utf-8") as f:
+            f.write("## front\n\n src/app/filter.scss | 4 ++--\n 1 file changed\n\ndiff --git a/x b/x\n+secret diff\n")
+        return config
+
+    def test_the_brain_gate_spares_the_curator_when_nothing_documented_changes(self):
+        url, got, _ = self.fake_ollama([self.ollama_answer(json.dumps({"update": False, "reason": "Styling only", "facts": []}))])
+        self.gated_board(url)
+        record = kanvas.gate_task(self.path, "DV-02")
+        self.assertEqual((record["update"], record["engine"], record["model"]), (False, "ollama", "qwen3:4b"))
+        prompt = got[0]["messages"][0]["content"]
+        self.assertIn("Restyled the city filter", prompt)
+        self.assertIn("src/app/filter.scss", prompt)
+        self.assertNotIn("secret diff", prompt)
+        self.assertIn("modules/news.md", prompt)
+        run = self.get("DV-02")["work"]["automation"]
+        self.assertEqual((run["knowledge"], run["gate"]["reason"]), ([], "Styling only"))
+        self.assertIn("Brain gate (ollama qwen3:4b): needs no documentation update", self.get("DV-02")["notes"][-1]["text"])
+        self.assertIsNone(kanvas.curate_task(self.path, "DV-02"))
+        self.assertEqual(self.get("DV-02")["curated"], "none")
+        self.assertIsNone(kanvas.gate_task(self.path, "DV-02") and None)
+
+    def test_the_brain_gate_hands_its_facts_to_the_curator(self):
+        url, _, _ = self.fake_ollama([self.ollama_answer(json.dumps({"update": True, "reason": "New filter",
+                                                                     "facts": ["modules/news.md: news can be filtered by city"]}))])
+        self.gated_board(url)
+        kanvas.gate_task(self.path, "DV-02")
+        doc = self.get(kanvas.curate_task(self.path, "DV-02"))
+        self.assertIn("- modules/news.md: news can be filtered by city", doc["work"]["plan"])
+
+    def test_a_brain_gate_that_cannot_answer_leaves_the_curator_as_before(self):
+        self.gated_board("http://127.0.0.1:9")
+        record = kanvas.gate_task(self.path, "DV-02")
+        self.assertIn("error", record)
+        run = self.get("DV-02")["work"]["automation"]
+        self.assertNotIn("knowledge", run)
+        self.assertIn("could not decide", self.get("DV-02")["notes"][-1]["text"])
+        self.assertTrue(kanvas.curate_task(self.path, "DV-02"))
+
+    def test_the_dispatcher_asks_the_gate_before_the_curator_only_when_there_is_no_knowledge(self):
+        self.gated_board("http://127.0.0.1:9")
+        with mock.patch.object(kanvas.AutomationDispatcher, "_start_gate") as gate:
+            self.scan_launching(kanvas.load_board(self.path))
+        gate.assert_called_once()
+        self.assertFalse(self.get("DV-02").get("curated"))
+
+        def known(board):
+            kanvas.find_task(board, "DV-02")["work"]["automation"]["knowledge"] = ["modules/news.md: x"]
+        kanvas.mutate(self.path, known)
+        with mock.patch.object(kanvas.AutomationDispatcher, "_start_gate") as gate:
+            self.scan_launching(kanvas.load_board(self.path))
+        gate.assert_not_called()
+        self.assertTrue(self.get("DV-02").get("curated"))
+
+    def test_a_failed_run_is_explained_in_a_few_lines_when_asked(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        with mock.patch.object(kanvas, "explain_failure", return_value="npm ci failed: no network to the registry.") as explain:
+            self.run_claude(repo, ["Credit balance is too low"], returncode=1, explain_failures=True)
+        explain.assert_called_once()
+        summary = self.get("DV-02")["work"]["automation"]["summary"]
+        self.assertTrue(summary.startswith("In short: npm ci failed"))
+        with mock.patch.object(kanvas, "explain_failure") as explain:
+            self.run_claude(repo, ["Credit balance is too low"], returncode=1)
+        explain.assert_not_called()
+
+    def test_explain_failure_reads_the_end_of_the_log_and_masks_secrets(self):
+        url, got, _ = self.fake_ollama([self.ollama_answer("The token ghp_SECRETVALUE123 was refused.")])
+        config = kanvas.automation_config(self.ollama_board(url), self.path)
+        log = os.path.join(config["runs"], "dv-02-r1.jsonl")
+        self.stream_log(log, {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "npm ci"}}]}})
+        with mock.patch.dict(os.environ, {"KANVAS_GITHUB_TOKEN": "ghp_SECRETVALUE123"}):
+            text = kanvas.explain_failure(config, "DV-02", 1, "Claude exited with code 1", log)
+        self.assertEqual(text, "The token *** was refused.")
+        self.assertIn("tool: Bash npm ci", got[0]["messages"][0]["content"])
+        self.assertEqual(kanvas.explain_failure(kanvas.automation_config(self.ollama_board("http://127.0.0.1:9"), self.path),
+                                                "DV-02", 1, "x", log), "")
+
+    def test_a_job_on_ollama_triages_from_the_board_alone(self):
+        url, got, _ = self.fake_ollama([self.ollama_answer(json.dumps({"summary": "one", "propose": [], "notes": [{"task": "DV-03", "text": "Duplicate of DV-02?"}]}))])
+        board = self.ollama_board(url)
+        board["automation"]["agents"]["triage"] = {"engine": "ollama", "model": "qwen3:4b", "ollama_url": url}
+        board["automation"]["jobs"] = [{"name": "triage", "prompt": "Find duplicates", "every_hours": 24, "role": "triage"}]
+        write_board(self.path, board)
+        record = kanvas.run_job(self.path, "triage")
+        self.assertEqual((record["summary"], record["noted"], record["cost"]), ("one", ["DV-03"], 0.0))
+        prompt = got[0]["messages"][0]["content"]
+        self.assertIn("You cannot open files", prompt)
+        self.assertEqual(got[0]["format"], "json")
+        self.assertEqual(self.get("DV-03")["notes"][-1]["by"], "job:triage")
+
+    def test_the_benchmark_scores_each_candidate_on_the_same_cases(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        write_board(self.path, self.automated_board(repo))
+        cases = [{"id": "g1", "title": "Restyle", "summary": "CSS only", "expect": False},
+                 {"id": "g2", "title": "New route", "summary": "Added GET /news/reads", "expect": True}]
+
+        def answer(config, kind, prompt, log, schema=None, role=None):
+            update = role.get("engine") == "ollama" or "news/reads" in prompt
+            with open(log, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "result", "total_cost_usd": 0 if role.get("engine") else 0.002}) + "\n")
+            return "", {"update": update, "reason": "", "facts": []}, 1.5
+        out = os.path.join(self.dir, "bench")
+        os.makedirs(out)
+        with mock.patch.object(kanvas, "ask_model", side_effect=answer):
+            rows = kanvas.run_bench(self.path, "gate", cases, ["claude:haiku", "ollama:qwen3:4b"], out)
+        scores = {(r["candidate"], r["case"]): r["score"] for r in rows}
+        self.assertEqual(scores, {("claude:haiku", "g1"): 1.0, ("claude:haiku", "g2"): 1.0,
+                                  ("ollama:qwen3:4b", "g1"): 0.0, ("ollama:qwen3:4b", "g2"): 1.0})
+        report = kanvas.bench_report("gate", rows)
+        self.assertIn("| claude:haiku | 100% | 1.5 | 1.5 | 0.004 | 0 |", report)
+        self.assertIn("| ollama:qwen3:4b | 50% |", report)
+        self.assertEqual(kanvas.bench_score("summary", {"expect": ["npm ci", "registry"]}, None, "npm ci could not reach it"), 0.5)
+
     def test_usage_needs_automation(self):
         self.assertIn("Automation is not enabled", self.fails("usage"))
 
