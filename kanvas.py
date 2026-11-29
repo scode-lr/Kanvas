@@ -5437,19 +5437,23 @@ def run_bench(path, kind, cases, candidates, out):
                 text, data, seconds, error = "", None, 0.0, str(e)
             result = read_result(log) or {}
             rows.append({"case": case["id"], "candidate": spec, "score": bench_score(kind, case, data, text),
+                         "missed": kind == "gate" and case.get("expect") is True and not (isinstance(data, dict) and data.get("update") is True),
                          "seconds": round(seconds, 1), "cost": float(result.get("total_cost_usd") or 0),
                          "answer": _clip(text, 400), "error": _clip(error, 300)})
     return rows
 
 
 def bench_report(kind, rows):
-    lines = [f"# Benchmark: {kind}", "", "| Candidate | Score | Mean seconds | Max seconds | Cost (USD) | Errors |", "|---|---|---|---|---|---|"]
+    # For the gate the harmful mistake is a missed update (the documentation goes stale); an extra one only runs the curator.
+    lines = [f"# Benchmark: {kind}", "", "| Candidate | Score | Mean seconds | Max seconds | Cost (USD) | Errors | Missed updates |",
+             "|---|---|---|---|---|---|---|"]
     for spec in dict.fromkeys(r["candidate"] for r in rows):
         mine = [r for r in rows if r["candidate"] == spec]
         ok = [r for r in mine if not r["error"]]
         lines.append(f"| {spec} | {sum(r['score'] for r in mine) / len(mine):.0%} | "
                      f"{(sum(r['seconds'] for r in ok) / len(ok)) if ok else 0:.1f} | {max([r['seconds'] for r in ok] or [0]):.1f} | "
-                     f"{sum(r['cost'] for r in mine):.3f} | {len(mine) - len(ok)} |")
+                     f"{sum(r['cost'] for r in mine):.3f} | {len(mine) - len(ok)} | "
+                     + (f"{sum(1 for r in mine if r.get('missed'))} |" if kind == "gate" else "- |"))
     lines += ["", "| Case | " + " | ".join(dict.fromkeys(r["candidate"] for r in rows)) + " |",
               "|---|" + "---|" * len(dict.fromkeys(r["candidate"] for r in rows))]
     for case in dict.fromkeys(r["case"] for r in rows):

@@ -3824,8 +3824,9 @@ class AutomationTests(TempBoard):
         self.assertEqual(scores, {("claude:haiku", "g1"): 1.0, ("claude:haiku", "g2"): 1.0,
                                   ("ollama:qwen3:4b", "g1"): 0.0, ("ollama:qwen3:4b", "g2"): 1.0})
         report = kanvas.bench_report("gate", rows)
-        self.assertIn("| claude:haiku | 100% | 1.5 | 1.5 | 0.004 | 0 |", report)
-        self.assertIn("| ollama:qwen3:4b | 50% |", report)
+        self.assertIn("| claude:haiku | 100% | 1.5 | 1.5 | 0.004 | 0 | 0 |", report)
+        self.assertIn("| ollama:qwen3:4b | 50% | 1.5 | 1.5 | 0.000 | 0 | 0 |", report)
+        self.assertEqual([r["missed"] for r in rows if r["case"] == "g2"], [False, False])
         self.assertEqual(kanvas.bench_score("summary", {"expect": ["npm ci", "registry"]}, None, "npm ci could not reach it"), 0.5)
 
     def test_usage_needs_automation(self):
