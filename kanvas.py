@@ -5199,7 +5199,8 @@ def usage_runs(board, config):
         parts = LOG_NAME.match(stem)
         roles = {"review-strong": "reviewer-strong", "review": "reviewer", "design": "designer", "po": "po",
                  "gate": "gate", "explain": "explainer"}
-        reviewer = "scout" if job else roles.get(parts.group("kind") or "")
+        job_roles = {j["name"]: j["role"] for j in config.get("jobs") or []}
+        reviewer = job_roles.get(job.group("name"), "scout") if job else roles.get(parts.group("kind") or "")
         if not job and stem not in tasks:
             stem = parts.group("slug")
         task = None if job else tasks.get(stem)
@@ -5403,7 +5404,7 @@ def bench_candidate(spec):
 
 
 def bench_score(kind, case, data, text):
-    """How well one answer does: for `gate`, 1 when the decision is the expected one; for `summary`, the share of the
+    """How well one answer does: for `gate`, 1 when the decision is the expected one; for `explain`, the share of the
     expected facts the answer names (case-insensitive)."""
     if kind == "gate":
         return 1.0 if isinstance(data, dict) and data.get("update") is case["expect"] else 0.0
@@ -8762,8 +8763,8 @@ def build_parser():
     p.add_argument("action", nargs="?", choices=("now", "list", "verify", "restore"), default="now")
     p.add_argument("archive", nargs="?")
     p.add_argument("--to", help="an empty folder to restore into (never the live board)")
-    p = add("bench", cmd_bench, "benchmark a single-shot role (gate, summary) on fixed cases: a local model against Claude")
-    p.add_argument("kind", choices=("gate", "summary"))
+    p = add("bench", cmd_bench, "benchmark a single-shot role (gate, explain) on fixed cases: a local model against Claude")
+    p.add_argument("kind", choices=("gate", "explain"))
     p.add_argument("--cases", required=True, help="a JSON list of cases (see bench/ in the Kanvas repository)")
     p.add_argument("--candidates", default="claude:haiku,ollama:qwen3:4b",
                    help="comma-separated claude:<model> and ollama:<model> (default claude:haiku,ollama:qwen3:4b)")

@@ -318,7 +318,7 @@ When a task reaches Review, Factory has an agent review it before you read it, a
 - `explainer` (`"explain_failures": true`): when a run stops, a few lines on what went wrong and what would unblock it lead its summary, the board note and the Telegram notice.
 - Scheduled jobs whose `role` is on Ollama work from the board alone (no files), which suits triage.
 
-`gate` and `explainer` are built in on haiku; move one to a local model only after `kanvas bench gate|summary --cases bench/<kind>.json --candidates claude:haiku,ollama:qwen3:4b,...` shows it does as well: it runs the same labelled cases through each candidate and writes a report with score, time and cost to `.kanvas/runs/_bench-*`.
+`gate` and `explainer` are built in on haiku; move one to a local model only after `kanvas bench gate|explain --cases bench/<kind>.json --candidates claude:haiku,ollama:qwen3:4b,...` shows it does as well: it runs the same labelled cases through each candidate and writes a report with score, time and cost to `.kanvas/runs/_bench-*`.
 
 **Iterating.** Comment on the pull request in GitHub, or use Send back in the board (or let an agent reviewer request changes), and the task returns to Doing. Factory then runs Claude again as the next round, in the same worktree and branch: the prompt carries the notes written since the last round (the runner's own excluded) and the comments, reviews and inline comments left on the pull request since then. The new commits go to the same pull request, which gets a comment for the round, and the task goes back to Review. `max_rounds` (default 3) stops the loop: the task stays in Doing, marked failed, until you continue by hand or raise the limit and run `retry ID`. The task panel shows the round.
 

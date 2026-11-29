@@ -3800,6 +3800,8 @@ class AutomationTests(TempBoard):
         write_board(self.path, board)
         record = kanvas.run_job(self.path, "triage")
         self.assertEqual((record["summary"], record["noted"], record["cost"]), ("one", ["DV-03"], 0.0))
+        config = kanvas.automation_config(kanvas.load_board(self.path), self.path)
+        self.assertEqual([(r["task"], r["agent"]) for r in kanvas.usage_runs(kanvas.load_board(self.path), config)], [("job:triage", "triage")])
         prompt = got[0]["messages"][0]["content"]
         self.assertIn("You cannot open files", prompt)
         self.assertEqual(got[0]["format"], "json")
@@ -3828,7 +3830,7 @@ class AutomationTests(TempBoard):
         self.assertIn("| claude:haiku | 100% | 1.5 | 1.5 | 0.004 | 0 | 0 |", report)
         self.assertIn("| ollama:qwen3:4b | 50% | 1.5 | 1.5 | 0.000 | 0 | 0 |", report)
         self.assertEqual([r["missed"] for r in rows if r["case"] == "g2"], [False, False])
-        self.assertEqual(kanvas.bench_score("summary", {"expect": ["npm ci", "registry"]}, None, "npm ci could not reach it"), 0.5)
+        self.assertEqual(kanvas.bench_score("explain", {"expect": ["npm ci", "registry"]}, None, "npm ci could not reach it"), 0.5)
 
     def test_usage_needs_automation(self):
         self.assertIn("Automation is not enabled", self.fails("usage"))
