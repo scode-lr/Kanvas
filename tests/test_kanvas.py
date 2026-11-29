@@ -1431,7 +1431,7 @@ class AutomationTests(TempBoard):
 
         def completed(command, **kwargs):
             runs = os.path.join(self.dir, ".kanvas", "runs")
-            with open(os.path.join(runs, "dv-02.jsonl"), "w", encoding="utf-8") as f:
+            with open(kwargs["stdout"].name, "w", encoding="utf-8") as f:
                 for event in events:
                     f.write((event if isinstance(event, str) else json.dumps(event)) + "\n")
             return mock.Mock(returncode=returncode)
@@ -2351,7 +2351,7 @@ class AutomationTests(TempBoard):
         self.assertEqual((command[command.index("--agent") + 1], command[command.index("--model") + 1]), ("reviewer", "haiku"))
         self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep")
         self.assertEqual(call["cwd"], self.dir)
-        self.assertTrue(call["log"].endswith("dv-02-review.jsonl"))
+        self.assertTrue(call["log"].endswith("dv-02-r1-review.jsonl"))
         for text in ("A club admin can export players", "+export()", "Added the export. E2E: not run", "feature/DV-02 against origin/dev"):
             self.assertIn(text, call["prompt"])
         self.assertEqual(len(self.comments), 1)
@@ -2403,7 +2403,7 @@ class AutomationTests(TempBoard):
         # After two rounds of the haiku reviewer, the third review is made by the strong reviewer (sonnet).
         command = self.review_calls[0]["command"]
         self.assertEqual(command[command.index("--model") + 1], "sonnet")
-        self.assertTrue(self.review_calls[0]["log"].endswith("dv-02-review-strong.jsonl"))
+        self.assertTrue(self.review_calls[0]["log"].endswith("dv-02-r3-review-strong.jsonl"))
         self.assertEqual(len(self.review_calls), 1)
         self.assertIn("round 2 findings", self.review_calls[0]["prompt"])
         task = self.get("DV-02")
@@ -2429,7 +2429,7 @@ class AutomationTests(TempBoard):
         first, second = self.review_calls
         self.assertEqual(first["command"][first["command"].index("--model") + 1], "haiku")
         self.assertEqual(second["command"][second["command"].index("--model") + 1], "sonnet")
-        self.assertTrue(second["log"].endswith("dv-02-review-strong.jsonl"))
+        self.assertTrue(second["log"].endswith("-review-strong.jsonl"))
         self.assertIn('Use "escalate" when', first["prompt"])
         self.assertIn("do not escalate", second["prompt"])
         self.assertNotIn('Use "escalate" when', second["prompt"])
@@ -3112,7 +3112,7 @@ class AutomationTests(TempBoard):
         write_board(self.path, board)
 
         def completed(command, **kwargs):
-            with open(os.path.join(self.dir, ".kanvas", "runs", "dv-02.jsonl"), "w", encoding="utf-8") as f:
+            with open(kwargs["stdout"].name, "w", encoding="utf-8") as f:
                 f.write(json.dumps(self.success_events()[0]) + "\n")
             return mock.Mock(returncode=0)
 
@@ -3128,6 +3128,259 @@ class AutomationTests(TempBoard):
         self.assertIn("did not publish this documentation run", run["summary"])
         self.assertNotIn("knowledge", run)
         publish.assert_not_called()
+
+    # --- Autonomy: a log per round, the live log, Telegram notices and scheduled jobs (OPS-23) ---
+
+    def stream_log(self, path, *events):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            for event in events:
+                f.write((event if isinstance(event, str) else json.dumps(event)) + "\n")
+
+    def test_every_round_and_every_attempt_keeps_its_own_log(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        config = kanvas.automation_config(self.automated_board(repo), self.path)
+        os.makedirs(config["runs"])
+        first = kanvas.run_log_path(config, "DV-02", 1)
+        self.assertEqual(os.path.basename(first), "dv-02-r1.jsonl")
+        open(first, "w").close()
+        self.assertEqual(os.path.basename(kanvas.run_log_path(config, "DV-02", 1)), "dv-02-r1-2.jsonl")
+        self.assertEqual(os.path.basename(kanvas.run_log_path(config, "DV-02", 2)), "dv-02-r2.jsonl")
+        self.assertEqual(os.path.basename(kanvas.run_log_path(config, "DV-02", 2, "review")), "dv-02-r2-review.jsonl")
+        self.run_claude(repo, self.success_events(), pulls=[self.agent_pull()])
+        # r1 was taken above, so this run is the second attempt of round 1.
+        self.assertTrue(self.get("DV-02")["work"]["automation"]["log"].endswith("dv-02-r1-2.jsonl"))
+
+    def test_usage_reads_the_logs_of_rounds_attempts_ci_fixes_reviews_and_jobs(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        kanvas.find_task(board, "DV-02")["work"]["automation"] = {"agent": "implementer"}
+        write_board(self.path, board)
+        runs = os.path.join(self.dir, ".kanvas", "runs")
+        result = lambda cost: {"type": "result", "num_turns": 2, "total_cost_usd": cost, "modelUsage": {"claude-haiku-5-5": {}}}
+        for name, cost in (("dv-02.jsonl", 0.1), ("dv-02-r1.jsonl", 0.2), ("dv-02-r2-2.jsonl", 0.3), ("dv-02-r2-ci1.jsonl", 0.4),
+                           ("dv-02-r2-review-strong.jsonl", 0.5), ("_job-brain-gaps-20261129-070000.jsonl", 0.6)):
+            self.stream_log(os.path.join(runs, name), result(cost))
+        rows = {(r["task"], r["round"], r["agent"], r["cost"]) for r in kanvas.usage_runs(kanvas.load_board(self.path), kanvas.automation_config(kanvas.load_board(self.path), self.path))}
+        self.assertEqual(rows, {("DV-02", None, "implementer", 0.1), ("DV-02", 1, "implementer", 0.2), ("DV-02", 2, "implementer", 0.3),
+                                ("DV-02", 2, "implementer", 0.4), ("DV-02", 2, "reviewer-strong", 0.5),
+                                ("job:brain-gaps", None, "scout", 0.6)})
+
+    def test_the_live_log_shows_what_the_agent_says_and_does_and_masks_secrets(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        log = os.path.join(self.dir, ".kanvas", "runs", "dv-02-r1.jsonl")
+        kanvas.find_task(board, "DV-02")["work"]["automation"] = {"status": "running", "round": 1, "log": log}
+        write_board(self.path, board)
+        self.stream_log(log,
+                        {"type": "system", "subtype": "init", "model": "claude-sonnet-5-5"},
+                        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Reading the news module"},
+                                                                       {"type": "tool_use", "name": "Bash", "input": {"command": "npm test -- news"}}]}},
+                        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "huge output"}]}},
+                        "not json",
+                        {"type": "assistant", "message": {"content": [{"type": "text", "text": "token is ghp_SECRETVALUE123"}]}},
+                        {"type": "result", "is_error": False, "num_turns": 4, "total_cost_usd": 0.31})
+        with mock.patch.dict(os.environ, {"KANVAS_GITHUB_TOKEN": "ghp_SECRETVALUE123"}):
+            info = kanvas.task_log(kanvas.load_board(self.path), self.path, "DV-02")
+        self.assertEqual((info["status"], info["round"], info["log"]), ("running", 1, "dv-02-r1.jsonl"))
+        self.assertEqual([e["kind"] for e in info["events"]], ["start", "text", "tool", "text", "end"])
+        self.assertEqual(info["events"][2]["text"], "Bash npm test -- news")
+        self.assertNotIn("huge output", json.dumps(info))
+        self.assertEqual(info["events"][3]["text"], "token is ***")
+        self.assertEqual(info["events"][4]["text"], "finished · 4 turns · $0.31")
+        self.assertEqual(len(kanvas.task_log(kanvas.load_board(self.path), self.path, "DV-02", limit=2)["events"]), 2)
+        _, out, _ = self.run_cli("log", "DV-02")
+        self.assertIn("$ Bash npm test -- news", out)
+        self.assertIn("round 1 · running", out)
+
+    def test_following_a_log_reads_each_new_line_once_and_waits_for_a_line_being_written(self):
+        log = os.path.join(self.dir, "run.jsonl")
+        say = lambda text: json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+        with open(log, "w", encoding="utf-8", newline="\n") as f:
+            f.write(say("one") + "\n" + say("two")[:10])
+        events, offset = kanvas.log_events_since(log, 0)
+        self.assertEqual([e["text"] for e in events], ["one"])
+        with open(log, "a", encoding="utf-8", newline="\n") as f:
+            f.write(say("two")[10:] + "\n" + say("three") + "\n")
+        events, offset = kanvas.log_events_since(log, offset)
+        self.assertEqual([e["text"] for e in events], ["two", "three"])
+        self.assertEqual(kanvas.log_events_since(log, offset)[0], [])
+        # Starting in the middle of a line skips it.
+        self.assertEqual([e["text"] for e in kanvas.log_events_since(log, 5)[0]], ["two", "three"])
+
+    def test_the_live_log_reads_only_the_runs_folder(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        outside = os.path.join(self.dir, "elsewhere.jsonl")
+        self.stream_log(outside, {"type": "assistant", "message": {"content": [{"type": "text", "text": "private"}]}})
+        kanvas.find_task(board, "DV-02")["work"]["automation"] = {"status": "completed", "log": outside}
+        write_board(self.path, board)
+        info = kanvas.task_log(kanvas.load_board(self.path), self.path, "DV-02")
+        self.assertEqual((info["log"], info["events"]), ("", []))
+        self.assertIn("no run log", self.fails("log", "DV-02"))
+
+    def test_the_bot_tells_the_owner_once_what_waits_for_them(self):
+        self.inbox_board()
+        bridge, api = self.bridge()
+        bridge.notify_waiting()
+        self.assertEqual(api.sent, [])
+
+        def op(board):
+            review = kanvas.find_task(board, "DV-02")
+            review["state"] = "review"
+            review["work"] = {"automation": {"status": "completed", "round": 2, "reviewed_round": 2,
+                                             "pull_requests": [{"name": "Frontend", "url": "https://github.com/a/b/pull/9"}]}}
+            review["review"] = {"agent": {"status": "approved", "summary": "Looks right\n- detail"}, "manual": {"status": "pending"}}
+            design = kanvas.find_task(board, "DV-03")
+            design["state"] = "doing"
+            design["work"] = {"design": {"status": "pending", "round": 1, "text": "A sheet"}}
+            kanvas.add_task(board, "Document the export", board["groups"][0], "Nothing in the brain about it", by="job:brain-gaps")
+        kanvas.mutate(self.path, op)
+        bridge.notify_waiting()
+        bridge.notify_waiting()
+        texts = [m["text"] for m in api.sent]
+        self.assertEqual(len(texts), 3)
+        self.assertTrue(any("DV-02" in x and "Review" in x and "pull/9" in x and "Looks right" in x for x in texts))
+        self.assertTrue(any("DV-03" in x and "diseño" in x for x in texts))
+        self.assertTrue(any("brain-gaps" in x and "Document the export" in x for x in texts))
+        # A review still running is not announced.
+        def back(board):
+            t = kanvas.find_task(board, "DV-02")
+            t["work"]["automation"]["round"] = 3
+            t["review"]["agent"] = {"status": "pending"}
+        kanvas.mutate(self.path, back)
+        bridge.notify_waiting()
+        self.assertEqual(len(api.sent), 3)
+
+    def test_the_bot_says_when_it_is_the_ci_that_fails(self):
+        self.inbox_board()
+        bridge, api = self.bridge()
+        bridge.notify_stopped()
+
+        def op(board):
+            task = kanvas.find_task(board, "DV-03")
+            task["state"] = "doing"
+            task["work"] = {"automation": {"status": "failed", "round": 1, "updated": "2026-01-02T00:00:00Z",
+                                           "summary": "Done.\n\nCI still fails after 2 fixes by the agent: Frontend: build."}}
+        kanvas.mutate(self.path, op)
+        bridge.notify_stopped()
+        self.assertIn("la CI de su pull request falla", api.sent[0]["text"])
+
+    def test_jobs_are_checked_when_the_board_is_read(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        self.assertEqual(kanvas.automation_config(board, self.path)["jobs"], [])
+        good = {"name": "brain-gaps", "prompt": "Find features the brain does not describe", "at": "07:30"}
+        board["automation"]["jobs"] = [good, {"name": "ci", "prompt": "Look at failing CI", "every_hours": 6, "max_items": 5}]
+        jobs = kanvas.automation_config(board, self.path)["jobs"]
+        self.assertEqual([(j["name"], j["role"], j["max_items"], j["enabled"]) for j in jobs],
+                         [("brain-gaps", "scout", 3, True), ("ci", "scout", 5, True)])
+        for bad in ({"name": "x", "prompt": "p"}, {"name": "x", "prompt": "p", "at": "7:30"},
+                    {"name": "x", "prompt": "p", "at": "07:30", "every_hours": 1}, {"name": "X Y", "prompt": "p", "at": "07:30"},
+                    {"name": "x", "prompt": "", "at": "07:30"}, {"name": "x", "prompt": "p", "every_hours": 0},
+                    {"name": "x", "prompt": "p", "at": "07:30", "max_items": 11}):
+            with self.subTest(bad=bad):
+                board["automation"]["jobs"] = [bad]
+                with self.assertRaises(kanvas.KanvasError):
+                    kanvas.automation_config(board, self.path)
+        board["automation"]["jobs"] = [good, dict(good)]
+        with self.assertRaises(kanvas.KanvasError):
+            kanvas.automation_config(board, self.path)
+
+    def test_a_job_is_due_once_a_day_at_its_time_or_every_so_many_hours(self):
+        local = kanvas.datetime.now().astimezone().tzinfo
+        at = lambda d, h, m=0: kanvas.datetime(2026, 11, d, h, m, tzinfo=local)
+        iso = lambda when: when.astimezone(kanvas.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        daily = {"enabled": True, "at": "07:30", "every_hours": None}
+        self.assertFalse(kanvas.job_due(daily, None, at(29, 7, 0)))
+        self.assertTrue(kanvas.job_due(daily, None, at(29, 7, 31)))
+        self.assertTrue(kanvas.job_due(daily, iso(at(28, 7, 31)), at(29, 9)))
+        self.assertFalse(kanvas.job_due(daily, iso(at(29, 7, 31)), at(29, 23)))
+        hourly = {"enabled": True, "at": None, "every_hours": 6}
+        self.assertTrue(kanvas.job_due(hourly, None, at(29, 1)))
+        self.assertFalse(kanvas.job_due(hourly, iso(at(29, 1)), at(29, 6, 59)))
+        self.assertTrue(kanvas.job_due(hourly, iso(at(29, 1)), at(29, 7)))
+        self.assertFalse(kanvas.job_due(dict(hourly, enabled=False), None, at(29, 7)))
+
+    def job_board(self, **job):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo, exist_ok=True)
+        board = self.automated_board(repo)
+        board["automation"]["jobs"] = [{"name": "brain-gaps", "prompt": "Find gaps in the brain", "every_hours": 24, **job}]
+        write_board(self.path, board)
+        return board
+
+    def fake_job(self, reply, returncode=0):
+        calls = []
+
+        def completed(command, **kwargs):
+            calls.append({"command": command, "prompt": kwargs.get("input"), "cwd": kwargs.get("cwd")})
+            with open(kwargs["stdout"].name, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "result", "is_error": False, "num_turns": 3, "total_cost_usd": 0.04,
+                                    "result": reply}) + "\n")
+            return mock.Mock(returncode=returncode, stopped=None)
+        return calls, mock.patch.object(kanvas, "agent_run", side_effect=completed)
+
+    def test_a_job_reads_only_and_factory_writes_its_proposals_and_notes(self):
+        self.job_board(max_items=3)
+        reply = ("Two gaps.\n```json\n" + json.dumps({"summary": "two gaps", "propose": [
+            {"title": "Document the export", "group": "DV", "desc": "No module covers it"},
+            {"title": f"{self.get('DV-03')['title']}", "group": "DV", "desc": "duplicate title"},
+            ],
+            "notes": [{"task": "DV-02", "text": "The brain says nothing about the city filter"}, {"task": "ZZ-9", "text": "unknown"}]}) + "\n```")
+        calls, patch = self.fake_job(reply)
+        with patch:
+            record = kanvas.run_job(self.path, "brain-gaps")
+        command = calls[0]["command"]
+        self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep")
+        self.assertIn("Bash", command[command.index("--disallowedTools") + 1:])
+        self.assertEqual(command[command.index("--model") + 1], "haiku")
+        self.assertIn("Find gaps in the brain", calls[0]["prompt"])
+        self.assertIn("DV-03", calls[0]["prompt"])
+        self.assertEqual(record["summary"], "two gaps")
+        new = self.get(record["proposed"][0])
+        self.assertEqual((new["state"], new["by"], new["title"], new["group"]), ("proposed", "job:brain-gaps", "Document the export", "DV"))
+        self.assertEqual(len(record["proposed"]), 1)
+        self.assertEqual(record["noted"], ["DV-02"])
+        self.assertEqual(self.get("DV-02")["notes"][-1]["by"], "job:brain-gaps")
+        config = kanvas.automation_config(kanvas.load_board(self.path), self.path)
+        self.assertEqual(kanvas.jobs_state(config)["brain-gaps"]["proposed"], record["proposed"])
+        _, out, _ = self.run_cli("jobs")
+        self.assertIn("brain-gaps  (every 24 h, scout)", out)
+        self.assertIn("two gaps", out)
+
+    def test_a_job_that_fails_writes_nothing_but_its_record(self):
+        self.job_board()
+        before = len(kanvas.load_board(self.path)["tasks"])
+        calls, patch = self.fake_job("no json here")
+        with patch:
+            record = kanvas.run_job(self.path, "brain-gaps")
+        self.assertTrue(record["summary"].startswith("failed"))
+        self.assertEqual(len(kanvas.load_board(self.path)["tasks"]), before)
+        self.assertIn("No job called", self.fails("jobs", "run", "ghost"))
+
+    def test_the_dispatcher_starts_a_due_job_once(self):
+        board = self.job_board()
+        config = kanvas.automation_config(board, self.path)
+        started = threading.Event()
+        dispatcher = object.__new__(kanvas.AutomationDispatcher)
+        dispatcher.lock, dispatcher.active = threading.Lock(), set()
+        release = threading.Event()
+
+        def slow(path, name):
+            started.set()
+            release.wait(2)
+        with mock.patch.object(kanvas, "run_job", side_effect=slow) as run:
+            dispatcher._start_due_jobs(self.path, config)
+            self.assertTrue(started.wait(2))
+            dispatcher._start_due_jobs(self.path, config)  # still running: not started again
+            release.set()
+        self.assertEqual(run.call_count, 1)
 
     def test_usage_needs_automation(self):
         self.assertIn("Automation is not enabled", self.fails("usage"))
@@ -3261,7 +3514,7 @@ class AutomationTests(TempBoard):
         automation = self.get("DV-02")["work"]["automation"]
         self.assertEqual(automation["status"], "failed")
         self.assertIn("Claude exited with code 1", automation["summary"])
-        self.assertIn("dv-02.jsonl", automation["summary"])
+        self.assertIn("dv-02-r1.jsonl", automation["summary"])
         publish.assert_not_called()
 
     # --- iterating: sent-back tasks run again with the feedback ---
@@ -3573,7 +3826,7 @@ class AutomationTests(TempBoard):
                 "url": "https://github.com/acme/front/pull/7"}
 
         def completed(command, **kwargs):
-            with open(os.path.join(self.dir, ".kanvas", "runs", "dv-02.jsonl"), "w", encoding="utf-8") as f:
+            with open(kwargs["stdout"].name, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"type": "result", "is_error": False, "result": "Handled the empty city"}) + "\n")
             return mock.Mock(returncode=0)
 
@@ -4659,6 +4912,23 @@ class ServerTests(TempBoard):
         self.assertEqual(body, self.raw())
         status, _, body = self.request("GET", self.api, headers={"If-None-Match": headers["ETag"]})
         self.assertEqual((status, body), (304, b""))
+
+    def test_serves_the_live_log_of_a_task(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        log = os.path.join(self.dir, ".kanvas", "runs", "dv-02-r1.jsonl")
+        os.makedirs(os.path.dirname(log))
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Working on it"}]}}) + "\n")
+        board = self.board()
+        board["automation"] = {"enabled": True, "repositories": [{"id": "front", "path": repo}]}
+        kanvas.find_task(board, "DV-02")["work"] = {"automation": {"status": "running", "round": 1, "log": log}}
+        write_board(self.path, board)
+        status, headers, body = self.request("GET", f"/{self.name}/api/log/DV-02")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(json.loads(body)["events"], [{"kind": "text", "text": "Working on it"}])
+        self.assertEqual(self.request("GET", f"/{self.name}/api/log/ZZ-99")[0], 404)
 
     def put_evidence(self, files, task_id="DV-02", folder=os.path.join(".kanvas", "evidence")):
         base = os.path.join(self.dir, folder, task_id)

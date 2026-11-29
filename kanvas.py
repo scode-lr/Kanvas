@@ -807,6 +807,7 @@ def automation_config(board, path):
         "review": review_settings(config.get("review")),
         "curator": curator_settings(config.get("curator")),
         "brain": brain_settings(config.get("brain")),
+        "jobs": job_settings(config.get("jobs")),
         "design": design_settings(config.get("design")),
         "ci": ci_settings(config.get("ci")),
         "max_rounds": _positive_int(config.get("max_rounds"), 3, "automation.max_rounds"),
@@ -817,6 +818,199 @@ def automation_config(board, path):
         "allowed_tools": _tool_list(config.get("allowed_tools"), CLAUDE_ALLOWED_TOOLS),
         "disallowed_tools": _tool_list(config.get("disallowed_tools"), CLAUDE_DISALLOWED_TOOLS),
     }
+
+
+JOB_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+JOB_AT = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+JOB_TOOLS = ("Read", "Glob", "Grep")
+
+
+def job_settings(value):
+    """`automation.jobs`: read-only jobs Factory runs on a schedule, each with `name`, `prompt`, and `at` ("HH:MM",
+    every day, local time) or `every_hours`; optionally `role` (default `scout`), `max_items` (default 3, at most 10)
+    and `enabled`. A job may only propose tasks and add notes, which Factory writes for it."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise KanvasError("automation.jobs must be a list of jobs")
+    jobs, names = [], set()
+    for i, job in enumerate(value):
+        where = f"automation.jobs[{i}]"
+        if not isinstance(job, dict):
+            raise KanvasError(f"{where} must be an object")
+        name = str(job.get("name") or "")
+        if not JOB_NAME.match(name) or name in names:
+            raise KanvasError(f"{where}.name must be a unique name of lowercase letters, digits, - and _")
+        names.add(name)
+        if not isinstance(job.get("prompt"), str) or not job["prompt"].strip():
+            raise KanvasError(f"automation.jobs.{name}.prompt must say what the job looks for")
+        at, every = job.get("at"), job.get("every_hours")
+        if (at is None) == (every is None):
+            raise KanvasError(f"automation.jobs.{name} needs either `at` (\"HH:MM\") or `every_hours`")
+        if at is not None and not (isinstance(at, str) and JOB_AT.match(at)):
+            raise KanvasError(f"automation.jobs.{name}.at must be a time such as \"07:30\"")
+        if every is not None:
+            every = _positive_int(every, None, f"automation.jobs.{name}.every_hours")
+        items = _positive_int(job.get("max_items"), 3, f"automation.jobs.{name}.max_items")
+        if items > 10:
+            raise KanvasError(f"automation.jobs.{name}.max_items must be 10 or less")
+        role = job.get("role", "scout")
+        if not isinstance(role, str) or not role:
+            raise KanvasError(f"automation.jobs.{name}.role must be the name of an agent role")
+        jobs.append({"name": name, "prompt": job["prompt"].strip(), "at": at, "every_hours": every, "role": role,
+                     "max_items": items, "enabled": _flag(job.get("enabled"), True, f"automation.jobs.{name}.enabled")})
+    return jobs
+
+
+def jobs_state_path(config):
+    return os.path.join(config["runs"], "_jobs.json")
+
+
+def jobs_state(config):
+    """When each job last ran and what it did: {name: {"at", "summary", "cost", "proposed", "noted"}}."""
+    try:
+        with open(jobs_state_path(config), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _local_time(iso):
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return None
+
+
+def job_due(job, last, now=None):
+    """Whether a job should run now. `at` runs once a day once that time has passed (a Factory that was off at that time
+    runs it when it starts); `every_hours` runs when that long has passed since the last run, or at once the first time."""
+    now = now or datetime.now().astimezone()
+    if not job["enabled"]:
+        return False
+    previous = _local_time(last) if last else None
+    if job["every_hours"]:
+        return previous is None or (now - previous).total_seconds() >= job["every_hours"] * 3600
+    hour, minute = (int(x) for x in job["at"].split(":"))
+    slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return now >= slot and (previous is None or previous < slot)
+
+
+def job_prompt(board, config, job):
+    tasks = "\n".join(f"- {t['id']} [{t['state']}] {t['title']}" for t in board["tasks"]
+                      if t["state"] not in ("done", "production", "discarded"))[:12000] or "(none)"
+    groups = "\n".join(f"- {g['id']}: {g['name']}" for g in board["groups"]) or "(none)"
+    brain = brain_folder(config)
+    docs = f"The documentation (the brain) is in {brain}.\n" if brain else ""
+    return f"""You run the scheduled job "{job['name']}" of the Factory board "{board['title']}". You only read: you cannot change any file, and you never start, approve or merge anything. Factory writes what you return, as proposed tasks for the owner to approve and as notes on existing tasks.
+
+The job:
+{job['prompt']}
+
+The project is in {config['root']}. {docs}Read only what the job needs.
+
+Groups:
+{groups}
+
+Tasks that are not closed (do not propose what one of them already covers; add a note to it instead):
+{tasks}
+
+Return at most {job['max_items']} items in total, only what is new and worth the owner's time. Returning nothing is a good answer. A proposal names a group from the list. Answer in the language the tasks are written in.
+
+End your reply with one fenced json block and nothing after it:
+```json
+{{"summary": "<one line>", "propose": [{{"title": "...", "group": "<group id>", "desc": "..."}}], "notes": [{{"task": "<task id>", "text": "..."}}]}}
+```
+"""
+
+
+def clean_job_reply(data, board, limit):
+    """A job's JSON checked: proposals with a title and a known group, notes on tasks that exist, at most `limit` in all."""
+    if not isinstance(data, dict):
+        return None
+    groups = {g["id"] for g in board["groups"]}
+    ids = {t["id"].upper() for t in board["tasks"]}
+    propose, notes = [], []
+    for item in data.get("propose") or []:
+        if isinstance(item, dict) and str(item.get("title") or "").strip():
+            group = str(item.get("group") or "").strip().upper()
+            propose.append({"title": _clip(str(item["title"]).strip(), 140), "group": group if group in groups else None,
+                            "desc": _clip(str(item.get("desc") or "").strip(), 4000)})
+    for item in data.get("notes") or []:
+        if isinstance(item, dict) and str(item.get("task") or "").upper() in ids and str(item.get("text") or "").strip():
+            notes.append({"task": str(item["task"]).upper(), "text": _clip(str(item["text"]).strip(), 4000)})
+    kept = (propose + notes)[:limit]
+    return {"summary": _clip(str(data.get("summary") or "").strip(), 300),
+            "propose": [x for x in kept if "title" in x], "notes": [x for x in kept if "task" in x]}
+
+
+def apply_job_reply(path, job, reply):
+    """Writes what a job returned: new proposals (by `job:<name>`, skipping a title a task already has) and notes."""
+    who = f"job:{job['name']}"
+
+    def op(board):
+        titles = {t["title"].strip().lower() for t in board["tasks"] if t["state"] != "discarded"}
+        proposed, noted = [], []
+        for item in reply["propose"]:
+            if item["title"].lower() in titles:
+                continue
+            group = next((g for g in board["groups"] if g["id"] == item["group"]), None) if item["group"] else None
+            task = add_task(board, item["title"], group, item["desc"], state="proposed", by=who)
+            titles.add(item["title"].lower())
+            proposed.append(task["id"])
+        for item in reply["notes"]:
+            add_note(find_task(board, item["task"]), item["text"], who)
+            noted.append(item["task"])
+        return proposed, noted
+    return mutate(path, op)
+
+
+JOBS_LOCK = threading.Lock()
+
+
+def run_job(path, name):
+    """Runs one scheduled job now, read-only, and writes what it returned. Returns its record in the jobs state."""
+    board = load_board(path)
+    config = automation_config(board, path)
+    if config is None:
+        raise KanvasError("Automation is not enabled for this board")
+    job = next((j for j in config["jobs"] if j["name"] == name), None)
+    if job is None:
+        raise KanvasError(f"No job called {name}; `kanvas jobs` lists them")
+    role = config["agents"].get(job["role"])
+    if role is None:
+        raise KanvasError(f"Job {name} names the agent role {job['role']}, which the board does not define")
+    # Whatever the role allows, a job only reads.
+    role = {**role, "allowed_tools": [t for t in role.get("allowed_tools") or JOB_TOOLS if t in JOB_TOOLS] or list(JOB_TOOLS),
+            "disallowed_tools": list(CLAUDE_DISALLOWED_TOOLS) + ["Bash", "Edit", "Write", "NotebookEdit"]}
+    brain = refresh_brain(config)
+    os.makedirs(config["runs"], exist_ok=True)
+    log = os.path.join(config["runs"], f"_job-{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.jsonl")
+    folders = [{"worktree": config["root"]}] + ([{"worktree": brain["path"]}] if brain else [])
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    started = now_iso()
+    with open(log, "w", encoding="utf-8", newline="\n") as output:
+        proc = agent_run(claude_command(config, folders, role), input=job_prompt(board, config, job), text=True,
+                         encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT, creationflags=flags,
+                         cwd=config["root"], env=agent_environment(), limits=agent_limits(config, role))
+    result = read_result(log)
+    record = {"at": started, "log": os.path.basename(log), "cost": float((result or {}).get("total_cost_usd") or 0),
+              "proposed": [], "noted": []}
+    if stop_text(proc) or result is None or proc.returncode or result.get("is_error"):
+        record["summary"] = "failed: " + (stop_text(proc) or _clip(str((result or {}).get("result") or f"exit code {proc.returncode}"), 300))
+    else:
+        reply = clean_job_reply(split_assist_reply(str(result.get("result") or ""))[1], board, job["max_items"])
+        if reply is None:
+            record["summary"] = "failed: the job returned no json block"
+        else:
+            record["proposed"], record["noted"] = apply_job_reply(path, job, reply)
+            record["summary"] = reply["summary"] or "done"
+    with JOBS_LOCK:
+        state = jobs_state(config)
+        state[name] = record
+        write_text_atomic(jobs_state_path(config), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    return record
 
 
 def task_repository_ids(task):
@@ -1128,6 +1322,9 @@ DEFAULT_AGENTS = {
     # Keeps the documentation repository in step with an accepted task; it only edits documentation, so it needs no shell.
     "curator": {"agent": "brain-curator", "model": "haiku", "effort": "low", "max_turns": 15, "timeout_minutes": 15,
                 "max_budget_usd": 0.5, "allowed_tools": ["Read", "Edit", "Write", "Glob", "Grep"]},
+    # Runs the scheduled jobs (`automation.jobs`): it reads the project and answers what to propose or note, nothing else.
+    "scout": {"model": "haiku", "effort": "low", "max_turns": 15, "timeout_minutes": 10, "max_budget_usd": 0.3,
+              "allowed_tools": ["Read", "Glob", "Grep"]},
 }
 
 
@@ -1446,6 +1643,128 @@ def refresh_brain(config):
             fallback = target if os.path.isfile(os.path.join(target, ".git")) else repo["path"]
             return {"path": fallback, "base": base, "commit": "", "error": "; ".join(problems)}
     return {"path": target, "base": base, "commit": commit, "error": "; ".join(problems)}
+
+
+# Every run keeps its own log: `<task>-r<round>[-<attempt>][-ci<n>][-<kind>].jsonl`. A scheduled job's is
+# `_job-<name>-<stamp>.jsonl`. Old boards have `<task>.jsonl`, which still reads as the task's.
+LOG_NAME = re.compile(r"^(?P<slug>.+?)(?:-r(?P<round>\d+)(?:-(?P<attempt>\d+))?)?(?:-ci(?P<ci>\d+))?"
+                      r"(?:-(?P<kind>review-strong|review|design|po))?$")
+JOB_LOG = re.compile(r"^_job-(?P<name>[a-z0-9][a-z0-9_-]*)-\d{8}-\d{6}$")
+
+
+def run_log_path(config, task_id, round_no, kind=""):
+    """A new log for one run of a task: each round, and each attempt within a round (a retry, a run continued after a
+    cut-off), gets its own file, so no run overwrites what an earlier one cost or did."""
+    stem = f"{automation_slug(task_id)}-r{int(round_no or 1)}"
+    suffix = f"-{kind}" if kind else ""
+    path = os.path.join(config["runs"], stem + suffix + ".jsonl")
+    attempt = 2
+    while os.path.exists(path):
+        path = os.path.join(config["runs"], f"{stem}-{attempt}{suffix}.jsonl")
+        attempt += 1
+    return path
+
+
+# Values that must never be shown, even if an agent printed one: Factory's tokens and Claude's.
+MASKED_VARS = GITHUB_TOKEN_VARS + SECRET_VARS + ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+
+
+def mask_secrets(text):
+    """`text` with the value of every secret variable of Factory's environment replaced by ***."""
+    text = str(text or "")
+    for name in MASKED_VARS:
+        value = os.environ.get(name) or ""
+        if len(value) >= 8:
+            text = text.replace(value, "***")
+    return text
+
+
+LIVE_TAIL_BYTES = 512 * 1024
+
+
+def _tool_line(item):
+    data = item.get("input") if isinstance(item.get("input"), dict) else {}
+    detail = next((str(data[k]) for k in ("command", "file_path", "path", "pattern", "url", "description") if data.get(k)), "")
+    return " ".join(x for x in (str(item.get("name") or "tool"), detail.replace("\n", " ")) if x)
+
+
+def log_events(path, limit=80):
+    """The readable lines of a stream-json run log, oldest first and at most `limit`: how it started, what the agent
+    said, the tools it called and how it ended. Tool output is left out, and secret values are masked."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return []
+    return log_events_since(path, max(0, size - LIVE_TAIL_BYTES))[0][-limit:]
+
+
+def log_events_since(path, offset):
+    """The readable lines written to a run log from byte `offset` on, and the offset to read from next time. A line
+    still being written is left for the next read; a read that starts inside a line skips that line."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n") + 1
+    text = data[:end].decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if offset and lines:
+        try:
+            with open(path, "rb") as f:
+                f.seek(offset - 1)
+                if f.read(1) != b"\n":
+                    lines = lines[1:]  # the first line was cut in the middle
+        except OSError:
+            pass
+    events = []
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            events.append({"kind": "start", "text": f"started · {event.get('model') or 'claude'}"})
+        elif kind == "assistant":
+            content = (event.get("message") or {}).get("content") if isinstance(event.get("message"), dict) else None
+            for item in content if isinstance(content, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text" and str(item.get("text") or "").strip():
+                    events.append({"kind": "text", "text": _clip(str(item["text"]).strip(), 800)})
+                elif item.get("type") == "tool_use":
+                    events.append({"kind": "tool", "text": _clip(_tool_line(item), 300)})
+        elif kind == "result":
+            try:
+                cost = float(event.get("total_cost_usd") or 0)
+            except (TypeError, ValueError):
+                cost = 0.0
+            events.append({"kind": "end", "text": f"{'failed' if event.get('is_error') else 'finished'} · "
+                                                 f"{event.get('num_turns') or '?'} turns · ${cost:.2f}"})
+    return [{**e, "text": mask_secrets(e["text"])} for e in events], offset + end
+
+
+def task_log(board, path, task_id, limit=80):
+    """The live log of a task's last run, for the board and `kanvas log`. Only a log inside the runs folder is read."""
+    task = find_task(board, task_id)
+    config = automation_config(board, path)
+    work = task.get("work") if isinstance(task.get("work"), dict) else {}
+    run = work.get("automation") if isinstance(work.get("automation"), dict) else {}
+    info = {"task": task["id"], "status": run.get("status") or "", "round": int(run.get("round") or 1),
+            "log": "", "events": []}
+    log = run.get("log")
+    if not config or not log:
+        return info
+    runs = os.path.realpath(config["runs"])
+    real = os.path.realpath(log)
+    if os.path.dirname(real) != runs or not real.endswith(".jsonl"):
+        return info
+    info.update(log=os.path.basename(real), events=log_events(real, limit))
+    return info
 
 
 KNOWLEDGE_LINE = re.compile(r"^[\s>*_`#-]*knowledge[*_`]*\s*:[*_`]*\s*(.*?)[*_`\s]*$", re.I)
@@ -2106,7 +2425,7 @@ def ask_reviewer(config, task, run, worktrees, changes, previous, role_name):
     if role is None:
         raise KanvasError(f"The board does not define the agent role {role_name}")
     os.makedirs(config["runs"], exist_ok=True)
-    log = os.path.join(config["runs"], f"{automation_slug(task['id'])}-{role_name.replace('reviewer', 'review', 1)}.jsonl")
+    log = run_log_path(config, task["id"], run.get("round") or 1, role_name.replace("reviewer", "review", 1))
     prompt = review_prompt(task, run, worktrees, changes, previous, strong=role_name != "reviewer")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     # It runs from the project folder, where the project's agents live, and may read every worktree.
@@ -2246,7 +2565,7 @@ def run_automation(path, task_id):
         round_no = int(previous.get("round") or 1)
         feedback = automation_feedback(task, previous, config["root"]) if round_no > 1 else ""
         os.makedirs(config["runs"], exist_ok=True)
-        log = os.path.join(config["runs"], f"{automation_slug(task_id)}.jsonl")
+        log = run_log_path(config, task_id, round_no)
         update_automation(path, task_id, "running", started=now_iso(), log=log, executor="claude", agent=role_name,
                           worktrees=[{k: x[k] for k in ("id", "path", "worktree", "branch", "commit")} for x in worktrees])
         prompt = automation_prompt(board, task, config, worktrees, round_no, feedback, brain=brain, knowledge=not curating)
@@ -3971,6 +4290,7 @@ class TelegramBridge:
         self.ignored = 0
         self.stopping = False
         self.stopped = None
+        self.waiting = None
 
     def notify_stopped(self):
         """Tells the owner, once, when the run of a task stops and waits for them. What was already stopped when the
@@ -3988,13 +4308,53 @@ class TelegramBridge:
         if self.stopped is not None:
             for key in sorted(set(now) - self.stopped):
                 task, run = now[key]
-                text = (f"🔴 {task['id']} se ha parado\n{task.get('title', '')}\n\nQué ha pasado: "
-                        f"{str(run.get('summary') or 'el agente no ha dado motivo')[:1500]}\n\n"
+                summary = str(run.get("summary") or "")
+                ci = "CI still fails" in summary or "CI fails (" in summary
+                head = f"❌ {task['id']}: la CI de su pull request falla" if ci else f"🔴 {task['id']} se ha parado"
+                text = (f"{head}\n{task.get('title', '')}\n\nQué ha pasado: "
+                        f"{(summary or 'el agente no ha dado motivo')[:1500]}\n\n"
                         "Qué necesita: que la reintentes, la termines a mano y la pases a revisión, o la pauses. "
                         "Se decide en el tablero.")
                 for user in sorted(self.users):
-                    self.reply(user, text)
+                    self.reply(user, mask_secrets(text))
         self.stopped = set(now)
+
+    def notify_waiting(self):
+        """Tells the owner, once each, what now waits for them: a task in Review whose automatic review is over, a design
+        proposal to approve, and a task a scheduled job proposed. What was waiting when the bridge started is not announced."""
+        try:
+            tasks = load_board(self.path).get("tasks") or []
+        except (KanvasError, OSError, ValueError):
+            return
+        now = {}
+        for task in tasks:
+            work = task.get("work") if isinstance(task.get("work"), dict) else {}
+            run = work.get("automation") if isinstance(work.get("automation"), dict) else {}
+            review = task.get("review") if isinstance(task.get("review"), dict) else {}
+            agent = review.get("agent") if isinstance(review.get("agent"), dict) else {}
+            manual = review.get("manual") if isinstance(review.get("manual"), dict) else {}
+            design = work.get("design") if isinstance(work.get("design"), dict) else {}
+            round_no = str(run.get("round") or 1)
+            if (task.get("state") == "review" and manual.get("status") != "approved"
+                    and (agent.get("status") not in (None, "pending") or str(run.get("reviewed_round") or "") == round_no)):
+                pulls = "\n".join(f"- {p.get('name') or p.get('id')}: {p.get('url')}" for p in run.get("pull_requests") or []
+                                   if isinstance(p, dict) and p.get("url"))
+                verdict = str(agent.get("summary") or "").split("\n", 1)[0]
+                now[("review", task["id"], round_no)] = (f"🟢 {task['id']} está en Review y espera tu revisión\n{task.get('title', '')}"
+                                                         + (f"\n\nRevisión automática: {verdict[:600]}" if verdict else "")
+                                                         + (f"\n\nPull requests:\n{pulls}" if pulls else ""))
+            if task.get("state") == "doing" and design.get("status") == "pending":
+                now[("design", task["id"], str(design.get("round") or 1))] = (
+                    f"🎨 {task['id']} tiene un diseño pendiente de aprobar\n{task.get('title', '')}\n\n"
+                    "Apruébalo o pide cambios en el panel de la tarea; nada se construye hasta entonces.")
+            if task.get("state") == "proposed" and str(task.get("by") or "").startswith("job:"):
+                now[("job", task["id"], "")] = (f"🔎 El trabajo programado {task['by'][4:]} propone {task['id']}\n"
+                                                f"{task.get('title', '')}\n\n{str(task.get('desc') or '')[:600]}")
+        if self.waiting is not None:
+            for key in sorted(set(now) - self.waiting):
+                for user in sorted(self.users):
+                    self.reply(user, mask_secrets(now[key]))
+        self.waiting = set(now)
 
     def try_pair(self, message):
         """The owner sends the code Factory showed on the board: from then on this Telegram account is heard."""
@@ -4143,6 +4503,7 @@ class TelegramBridge:
         """Listens until stopped. A dropped connection is retried."""
         while not self.stopping:
             self.notify_stopped()
+            self.notify_waiting()
             try:
                 updates = self.api("getUpdates", {"offset": self.offset, "timeout": 0 if once else 25,
                                                   "allowed_updates": ["message", "callback_query"]}, timeout=35)
@@ -4251,17 +4612,20 @@ def usage_runs(board, config):
             continue
         if result is None:
             continue
-        stem, reviewer = name[:-len(".jsonl")], None
-        for suffix, role in (("-review-strong", "reviewer-strong"), ("-review", "reviewer"), ("-design", "designer"), ("-po", "po")):
-            if stem.endswith(suffix):
-                stem, reviewer = stem[:-len(suffix)], role
-                break
-        task = tasks.get(stem)
+        stem = name[:-len(".jsonl")]
+        job = JOB_LOG.match(stem)
+        parts = LOG_NAME.match(stem)
+        roles = {"review-strong": "reviewer-strong", "review": "reviewer", "design": "designer", "po": "po"}
+        reviewer = "scout" if job else roles.get(parts.group("kind") or "")
+        if not job and stem not in tasks:
+            stem = parts.group("slug")
+        task = None if job else tasks.get(stem)
         run = ((task or {}).get("work") or {}).get("automation") or {}
         usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
         models = result.get("modelUsage") if isinstance(result.get("modelUsage"), dict) else {}
         rows.append({
-            "task": task["id"] if task else stem,
+            "task": f"job:{job.group('name')}" if job else task["id"] if task else stem,
+            "round": None if job or not parts.group("round") else int(parts.group("round")),
             "agent": reviewer or run.get("agent") or "-",
             "model": ", ".join(models) or "-",
             "turns": result.get("num_turns") or 0,
@@ -4325,6 +4689,65 @@ def cmd_usage(args):
         by_model.setdefault(r["model"], []).append(r["cost"])
     for model, costs in sorted(by_model.items(), key=lambda kv: -sum(kv[1])):
         print(f"  {model}: {len(costs)} runs, ${sum(costs):.2f}")
+
+
+def print_log_events(events):
+    marks = {"start": "▶", "text": "·", "tool": "$", "end": "■"}
+    for e in events:
+        print(f"{marks.get(e['kind'], '·')} {e['text']}", flush=True)
+
+
+def cmd_log(args):
+    """The live log of a task's last run; with --follow it keeps printing until the run ends."""
+    path = board_path(args)
+    board = load_board(path)
+    info = task_log(board, path, args.id, args.lines)
+    if not info["log"]:
+        raise KanvasError(f"{info['task']} has no run log")
+    print(f"{info['task']} · round {info['round']} · {info['status'] or 'no run'} · {info['log']}")
+    print_log_events(info["events"])
+    if not args.follow:
+        return
+    log = os.path.join(automation_config(board, path)["runs"], info["log"])
+    offset = os.path.getsize(log)
+    while info["status"] in ("queued", "running"):
+        time.sleep(2)
+        fresh, offset = log_events_since(log, offset)
+        print_log_events(fresh)
+        info = task_log(load_board(path), path, args.id, 1)
+        if info["log"] and info["log"] != os.path.basename(log):
+            log, offset = os.path.join(os.path.dirname(log), info["log"]), 0  # the next round or attempt
+    print_log_events(log_events_since(log, offset)[0])
+
+
+def cmd_jobs(args):
+    """The scheduled jobs, when each ran last and what it did; `jobs run NAME` runs one now."""
+    path = board_path(args)
+    board = load_board(path)
+    config = automation_config(board, path)
+    if config is None:
+        raise KanvasError("Automation is not enabled for this board")
+    if args.action == "run":
+        if not args.name:
+            raise KanvasError("Say which job: `jobs run NAME`")
+        record = run_job(path, args.name)
+        print(f"{args.name}: {record['summary']} (${record['cost']:.2f})")
+        for tid in record["proposed"]:
+            print(f"  proposed {tid}")
+        for tid in record["noted"]:
+            print(f"  note on {tid}")
+        return
+    if not config["jobs"]:
+        print("No scheduled jobs. Add them under automation.jobs.")
+        return
+    state = jobs_state(config)
+    for job in config["jobs"]:
+        when = f"every day at {job['at']}" if job["at"] else f"every {job['every_hours']} h"
+        last = state.get(job["name"]) or {}
+        print(f"{job['name']}  ({when}, {job['role']}{', off' if not job['enabled'] else ''})")
+        if last:
+            print(f"  last: {last.get('at')} · {last.get('summary')} · ${float(last.get('cost') or 0):.2f}"
+                  + (f" · proposed {', '.join(last.get('proposed') or [])}" if last.get("proposed") else ""))
 
 
 def cmd_note(args):
@@ -5304,6 +5727,7 @@ class AutomationDispatcher:
             clear_busy_marks(path)
             board = load_board(path)
         self._settle_orphan_stops(path, board)
+        self._start_due_jobs(path, config)
         cover, tasks = yolo_cover(board), task_map(board)
         for task in list(board["tasks"]):
             work = task.get("work") if isinstance(task.get("work"), dict) else {}
@@ -5395,6 +5819,38 @@ class AutomationDispatcher:
                         self.active.discard(key)
 
             threading.Thread(target=execute, name=f"kanvas-{task['id']}", daemon=True).start()
+
+    def _start_due_jobs(self, path, config):
+        """Starts every scheduled job that is due, one run at a time per job, in its own thread."""
+        if not config["jobs"]:
+            return
+        state = jobs_state(config)
+        for job in config["jobs"]:
+            token = ("job", os.path.normcase(os.path.abspath(path)), job["name"])
+            with self.lock:
+                if token in self.active:
+                    continue
+            if not job_due(job, (state.get(job["name"]) or {}).get("at")):
+                continue
+            with self.lock:
+                self.active.add(token)
+
+            def execute(name=job["name"], key=token):
+                try:
+                    run_job(path, name)
+                except Exception as e:
+                    try:
+                        with JOBS_LOCK:
+                            fresh = jobs_state(config)
+                            fresh[name] = {"at": now_iso(), "summary": f"failed: {e}", "cost": 0, "proposed": [], "noted": []}
+                            write_text_atomic(jobs_state_path(config), json.dumps(fresh, indent=2, ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
+                finally:
+                    with self.lock:
+                        self.active.discard(key)
+
+            threading.Thread(target=execute, name=f"kanvas-job-{job['name']}", daemon=True).start()
 
     def _settle_orphan_stops(self, path, board):
         """A stop asked for a run this Factory is not running (it restarted since) has nobody to answer it: the run is over."""
@@ -6630,6 +7086,12 @@ class BoardHandler(BaseHTTPRequestHandler):
             if self.headers.get("If-None-Match") == tag:
                 return self._send(304, headers={"ETag": tag})
             return self._send(200, data, headers={"ETag": tag})
+        if len(rest) == 3 and rest[:2] == ["api", "log"]:
+            try:
+                info = task_log(load_board(path), path, rest[2])
+            except KanvasError as e:
+                return self._error(404, str(e))
+            return self._send(200, json.dumps(info, ensure_ascii=False).encode("utf-8"), headers={"Cache-Control": "no-store"})
         if len(rest) == 3 and rest[:2] == ["api", "evidence"]:
             files = evidence_files(evidence_folder(evidence_root(path), rest[2]))
             return self._send(200, json.dumps({"files": files}).encode("utf-8"))
@@ -7457,6 +7919,13 @@ def build_parser():
     p.add_argument("file", nargs="?", default="none")
     p.add_argument("--check", action="store_true", help="also try to reach each server")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
+    p = add("log", cmd_log, "the live log of a task's last run: what the agent says and the tools it calls")
+    p.add_argument("id")
+    p.add_argument("-n", "--lines", type=int, default=80, help="how many lines to show (default 80)")
+    p.add_argument("-f", "--follow", action="store_true", help="keep printing until the run ends")
+    p = add("jobs", cmd_jobs, "the scheduled read-only jobs and their last run; `jobs run NAME` runs one now")
+    p.add_argument("action", nargs="?", choices=("list", "run"), default="list")
+    p.add_argument("name", nargs="?")
     p = add("usage", cmd_usage, "turns, cost and tokens of every automated run, per task, agent role and model")
     p.add_argument("--json", action="store_true", help="print the rows as JSON")
     p = add("note", cmd_note, "append a note to a task (keeps the description intact)")

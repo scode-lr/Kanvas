@@ -448,6 +448,11 @@ button.say { padding: 1px 6px; gap: 5px; font: 600 12px var(--mono); vertical-al
 .p-sec { display: flex; flex-direction: column; gap: 6px; }
 .p-sec + .p-sec { padding-top: 14px; border-top: 1px solid var(--border); }
 .p-sec[hidden] { display: none; }
+.live-lines { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.live-lines li { display: flex; gap: 6px; padding: 1px 0; overflow-wrap: anywhere; }
+.live-lines .ll-mark { flex: none; width: 1em; opacity: .6; }
+.live-lines .ll-tool { opacity: .75; }
+.live-lines .ll-end, .live-lines .ll-start { font-weight: 600; }
 .ev-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
 .ev-shot { display: block; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--surface-2); }
 .ev-shot:hover { border-color: var(--border-strong); }
@@ -4223,7 +4228,7 @@ const moveTo = (t, state) => undoable(ops.state(t.id, seenOf(t), state), moveWor
 const unlink = (id, dep) => undoable(ops.removeDep(id, dep), `${id} no longer waits for ${dep}`);
 
 // The built-in agent roles, which kanvas.py has too; the board's automation.agents changes and adds to them.
-const DEFAULT_AGENT_ROLES = { implementer: { model: "sonnet" }, complex: { model: "opus" }, reviewer: { model: "haiku" }, "reviewer-strong": { model: "sonnet" }, curator: { model: "haiku" }, designer: { model: "sonnet" }, po: { model: "sonnet" } };
+const DEFAULT_AGENT_ROLES = { implementer: { model: "sonnet" }, complex: { model: "opus" }, reviewer: { model: "haiku" }, "reviewer-strong": { model: "sonnet" }, curator: { model: "haiku" }, designer: { model: "sonnet" }, po: { model: "sonnet" }, scout: { model: "haiku" } };
 
 function agentRoles() {
   const given = board.automation?.agents && typeof board.automation.agents === "object" ? board.automation.agents : {};
@@ -5109,6 +5114,34 @@ function evidenceSection(id) {
   return section;
 }
 
+// The live log of the task's last run, read again every few seconds while it runs.
+function liveLogSection(t) {
+  const section = h("section", { class: "p-sec live-log", hidden: true });
+  const list = h("ol", { class: "live-lines" });
+  const head = h("div", { class: "section-head" }, "Live log");
+  const marks = { start: "▶", text: "·", tool: "$", end: "■" };
+  let timer = 0;
+  const load = () => {
+    if (!section.isConnected && timer) { clearInterval(timer); timer = 0; return; }
+    fetch(`api/log/${encodeURIComponent(t.id)}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d || !d.log) { section.hidden = true; return; }
+        head.replaceChildren("Live log", h("span", { class: "count" }, `round ${d.round} · ${d.status || "—"}`));
+        const pinned = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+        list.replaceChildren(...d.events.map((e) => h("li", { class: `ll-${e.kind}` }, h("span", { class: "ll-mark" }, marks[e.kind] || "·"), h("span", {}, e.text))));
+        section.hidden = false;
+        if (pinned) list.scrollTop = list.scrollHeight;
+        if (!["queued", "running"].includes(d.status) && timer) { clearInterval(timer); timer = 0; }
+      })
+      .catch(() => {});
+  };
+  section.append(head, list);
+  load();
+  if (["queued", "running"].includes(t.work?.automation?.status)) timer = setInterval(load, 3000);
+  return section;
+}
+
 function fillPanel(panel, t) {
   showPanel(panel, true);
   const busyBy = agentBusy(t), vs = vstate(t), ro = !!store.readOnly || !!busyBy;
@@ -5236,6 +5269,7 @@ function fillPanel(panel, t) {
       t.delivery.dev ? h("p", {}, h("b", {}, "Dev: "), t.delivery.dev.evidence) : null,
       t.delivery.release ? h("p", {}, h("b", {}, "Release: "), `${t.delivery.release.version} · ${t.delivery.release.evidence}`) : null,
       t.delivery.production ? h("p", {}, h("b", {}, "Production: "), t.delivery.production.evidence) : null)));
+  if (t.work?.automation?.log && ["doing", "review"].includes(vs)) workflow.push(liveLogSection(t));
   if (["doing", "review", "done", "production"].includes(vs)) workflow.push(evidenceSection(t.id));
 
   const noteBox = h("textarea", { rows: 1, value: drafts.note.get(t.id) || "", placeholder: t.state === "review" && t.work?.automation?.pull_requests?.length ? "Add a note: it asks for changes and the agent fixes the pull request" : "Add a note for your agent or yourself", "aria-label": "New note" });
