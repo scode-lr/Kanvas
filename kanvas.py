@@ -1033,7 +1033,8 @@ def make_backup(path, config):
     if not backup:
         raise KanvasError("Backups are off: set automation.backup to true or to an object")
     with BACKUP_LOCK:
-        os.makedirs(backup["folder"], exist_ok=True)
+        if not os.path.isdir(backup["folder"]):
+            os.makedirs(backup["folder"], mode=0o700)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         archive = os.path.join(backup["folder"], f"kanvas-{automation_slug(board_name(path))}-{stamp}.tar.gz")
         record = {"at": now_iso(), "archive": os.path.basename(archive)}
@@ -1053,14 +1054,14 @@ def make_backup(path, config):
                         "files": {name: _sha256(data) for name, data in contents}}
             contents.append(("MANIFEST.json", (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")))
             partial = archive + ".part"
-            with tarfile.open(partial, "w:gz") as tar:
-                for name, data in contents:
-                    info = tarfile.TarInfo(name)
-                    info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
-                    tar.addfile(info, io.BytesIO(data))
+            # Only its owner may read it, from the first byte written.
+            with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600), "wb") as raw:
+                with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+                    for name, data in contents:
+                        info = tarfile.TarInfo(name)
+                        info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
+                        tar.addfile(info, io.BytesIO(data))
             os.replace(partial, archive)
-            if hasattr(os, "chmod"):
-                os.chmod(archive, 0o600)
             check = verify_backup(archive)
             record.update(ok=check["ok"], problems=check["problems"], tasks=check["tasks"], size=os.path.getsize(archive))
             for old in backup_archives(backup)[:-backup["keep"]]:
@@ -6109,23 +6110,16 @@ class AutomationDispatcher:
         limit = config.get("max_parallel")
         if limit:
             with self.lock:
-                if len(self.active) >= limit:
+                # A backup runs no agent, so it takes no place.
+                if len([t for t in self.active if t[0] != "backup"]) >= limit:
                     return True
         return self._budget_spent(config)
 
     def _budget_spent(self, config):
         """Whether today's runs spent `automation.daily_budget_usd`."""
         cap = config.get("daily_budget_usd")
-        if cap:
-            # Reading every log each second would be wasteful, so the total is kept for a minute.
-            cache = self.__dict__.setdefault("spend_cache", {})
-            now = time.monotonic()
-            key = config["runs"]
-            if key not in cache or now - cache[key][0] > 60:
-                cache[key] = (now, spent_today(config))
-            if cache[key][1] >= cap:
-                return True
-        return False
+        # Reading every log each second would be wasteful: the total is read again at most once a minute.
+        return bool(cap) and _spent_cached(config) >= cap
 
     def _loop(self):
         while not self.stop_event.wait(1):

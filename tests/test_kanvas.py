@@ -3452,6 +3452,9 @@ class AutomationTests(TempBoard):
         record = kanvas.make_backup(self.path, config)
         self.assertTrue(record["ok"], record)
         self.assertEqual(record["tasks"], len(self.board()["tasks"]))
+        if os.name != "nt":
+            self.assertEqual(os.stat(os.path.join(config["backup"]["folder"], record["archive"])).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(config["backup"]["folder"]).st_mode & 0o777, 0o700)
         archive = os.path.join(config["backup"]["folder"], record["archive"])
         with kanvas.tarfile.open(archive, "r:gz") as tar:
             self.assertEqual(sorted(tar.getnames()), ["MANIFEST.json", "kanvas.json", "runs/_jobs.json"])
@@ -3560,6 +3563,10 @@ class AutomationTests(TempBoard):
         with mock.patch.object(kanvas, "make_backup") as make:
             dispatcher._start_due_backup(self.path, config)
         make.assert_not_called()
+        # A backup going on takes no place among the runs.
+        dispatcher.active = {("backup", "x")}
+        self.assertFalse(dispatcher._at_capacity(dict(config, max_parallel=1)))
+        dispatcher.active = set()
         config["jobs"] = kanvas.job_settings([{"name": "scan", "prompt": "p", "every_hours": 1}])
         with mock.patch.object(dispatcher, "_budget_spent", return_value=True), mock.patch.object(kanvas, "run_job") as run:
             dispatcher._start_due_jobs(self.path, config)
