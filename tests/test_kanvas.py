@@ -3382,6 +3382,206 @@ class AutomationTests(TempBoard):
             release.set()
         self.assertEqual(run.call_count, 1)
 
+    # --- Stability and security: sandbox, backups with a restore test, health and alerts (OPS-24) ---
+
+    def test_the_sandbox_is_off_unless_asked_and_checked_when_it_is(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        self.assertIsNone(kanvas.automation_config(board, self.path)["sandbox"])
+        board["automation"]["sandbox"] = {"allowed_domains": ["registry.npmjs.org"], "weaker_nested": True}
+        sandbox = kanvas.automation_config(board, self.path)["sandbox"]
+        self.assertEqual(sandbox, {"allowed_domains": ["registry.npmjs.org"], "excluded_commands": [], "allow_write": [],
+                                   "weaker_nested": True})
+        for bad in ("yes", {"allowed_domains": "x"}, {"weaker_nested": "no"}, {"allowed_domains": [""]}):
+            board["automation"]["sandbox"] = bad
+            with self.assertRaises(kanvas.KanvasError):
+                kanvas.automation_config(board, self.path)
+        board["automation"]["sandbox"] = {"enabled": False, "allowed_domains": ["x"]}
+        self.assertIsNone(kanvas.automation_config(board, self.path)["sandbox"])
+
+    def test_a_sandboxed_run_cannot_leave_the_sandbox_and_fails_rather_than_run_without_it(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        board["automation"]["sandbox"] = {"allowed_domains": ["registry.npmjs.org", "api.nuget.org"], "allow_write": ["/tmp/x"]}
+        config = kanvas.automation_config(board, self.path)
+        with mock.patch.object(kanvas, "sandbox_problem", return_value=""):
+            command = kanvas.claude_command(config, self.fake_worktrees(repo), config["agents"]["implementer"])
+            settings = json.loads(command[command.index("--settings") + 1])["sandbox"]
+            self.assertEqual((settings["enabled"], settings["failIfUnavailable"], settings["allowUnsandboxedCommands"],
+                              settings["autoAllowBashIfSandboxed"]), (True, True, False, True))
+            self.assertEqual(settings["network"], {"allowedDomains": ["registry.npmjs.org", "api.nuget.org"], "strictAllowlist": True})
+            self.assertEqual(settings["filesystem"], {"allowWrite": ["/tmp/x"]})
+            self.assertNotIn("enableWeakerNestedSandbox", settings)
+            # A role without a shell needs no sandbox.
+            self.assertNotIn("--settings", kanvas.claude_command(config, self.fake_worktrees(repo), config["agents"]["reviewer"]))
+        with mock.patch.object(kanvas, "sandbox_problem", return_value="the Bash sandbox needs bwrap"):
+            with self.assertRaises(kanvas.KanvasError) as caught:
+                kanvas.claude_command(config, self.fake_worktrees(repo), config["agents"]["implementer"])
+        self.assertIn("needs bwrap", str(caught.exception))
+
+    def test_the_sandbox_says_what_this_computer_lacks(self):
+        sandbox = {"allowed_domains": [], "excluded_commands": [], "allow_write": [], "weaker_nested": False}
+        self.assertEqual(kanvas.sandbox_problem(None), "")
+        with mock.patch.object(kanvas.os, "name", "nt"):
+            self.assertIn("Windows", kanvas.sandbox_problem(sandbox))
+        with mock.patch.object(kanvas.os, "name", "posix"), mock.patch.object(kanvas.sys, "platform", "linux"), \
+             mock.patch.object(kanvas.shutil, "which", return_value=None):
+            self.assertIn("bwrap and socat", kanvas.sandbox_problem(sandbox))
+        with mock.patch.object(kanvas.os, "name", "posix"), mock.patch.object(kanvas.sys, "platform", "linux"), \
+             mock.patch.object(kanvas.shutil, "which", return_value="/usr/bin/x"):
+            self.assertEqual(kanvas.sandbox_problem(sandbox), "")
+
+    def backup_board(self, **backup):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo, exist_ok=True)
+        board = self.automated_board(repo)
+        board["automation"]["backup"] = backup or True
+        write_board(self.path, board)
+        return kanvas.automation_config(board, self.path)
+
+    def test_a_backup_holds_the_board_and_small_state_and_passes_its_restore_test(self):
+        config = self.backup_board()
+        self.assertEqual(config["backup"]["folder"], os.path.join(self.dir, ".kanvas", "backups"))
+        os.makedirs(config["runs"], exist_ok=True)
+        with open(kanvas.jobs_state_path(config), "w", encoding="utf-8") as f:
+            json.dump({"brain-gaps": {"at": "2026-11-29T07:30:00Z"}}, f)
+        with open(os.path.join(config["runs"], "dv-02-r1.jsonl"), "w") as f:
+            f.write("{}\n")
+        record = kanvas.make_backup(self.path, config)
+        self.assertTrue(record["ok"], record)
+        self.assertEqual(record["tasks"], len(self.board()["tasks"]))
+        archive = os.path.join(config["backup"]["folder"], record["archive"])
+        with kanvas.tarfile.open(archive, "r:gz") as tar:
+            self.assertEqual(sorted(tar.getnames()), ["MANIFEST.json", "kanvas.json", "runs/_jobs.json"])
+        status = kanvas.backup_status(config)
+        self.assertEqual((status["last"]["archive"], status["last_ok"]["archive"]), (record["archive"], record["archive"]))
+        target = os.path.join(self.dir, "restored")
+        self.assertTrue(kanvas.restore_backup(archive, target)["ok"])
+        with open(os.path.join(target, "kanvas.json"), encoding="utf-8") as f, open(self.path, encoding="utf-8") as g:
+            self.assertEqual(f.read(), g.read())
+        with self.assertRaises(kanvas.KanvasError):
+            kanvas.restore_backup(archive, target)  # not empty
+
+    def test_a_damaged_backup_fails_its_restore_test(self):
+        config = self.backup_board()
+        archive = os.path.join(config["backup"]["folder"], kanvas.make_backup(self.path, config)["archive"])
+        work = os.path.join(self.dir, "unpacked")
+        with kanvas.tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(work)
+        with open(os.path.join(work, "kanvas.json"), "a", encoding="utf-8") as f:
+            f.write(" ")
+        with kanvas.tarfile.open(archive, "w:gz") as tar:
+            for name in ("kanvas.json", "MANIFEST.json"):
+                tar.add(os.path.join(work, name), name)
+        check = kanvas.verify_backup(archive)
+        self.assertFalse(check["ok"])
+        self.assertIn("kanvas.json does not match its checksum", check["problems"])
+        with open(archive, "wb") as f:
+            f.write(b"not a tar")
+        self.assertFalse(kanvas.verify_backup(archive)["ok"])
+
+    def test_old_backups_are_pruned_to_keep(self):
+        config = self.backup_board(keep=2)
+        made = []
+        for second in range(3):
+            with mock.patch.object(kanvas, "datetime", wraps=kanvas.datetime) as clock:
+                clock.now.return_value = kanvas.datetime(2026, 11, 29, 3, 30, second)
+                made.append(kanvas.make_backup(self.path, config)["archive"])
+        self.assertEqual([os.path.basename(a) for a in kanvas.backup_archives(config["backup"])], made[1:])
+        board = self.board()
+        board["automation"]["backup"] = {"keep": 0}
+        with self.assertRaises(kanvas.KanvasError):
+            kanvas.automation_config(board, self.path)
+        board["automation"]["backup"] = {"at": "3:30"}
+        with self.assertRaises(kanvas.KanvasError):
+            kanvas.automation_config(board, self.path)
+
+    def test_health_reports_failed_and_stale_backups_and_a_spent_budget(self):
+        config = self.backup_board()
+        health = kanvas.board_health(self.path)
+        self.assertTrue(health["ok"])
+        self.assertIn("no backup has been made yet", health["warnings"])
+        kanvas.make_backup(self.path, config)
+        self.assertEqual(kanvas.board_health(self.path)["warnings"], [])
+        status = kanvas.backup_status(config)
+        status["last"] = dict(status["last"], ok=False, problems=["disk full"])
+        with open(kanvas.backup_status_path(config["backup"]), "w", encoding="utf-8") as f:
+            json.dump(status, f)
+        health = kanvas.board_health(self.path)
+        self.assertFalse(health["ok"])
+        self.assertIn("disk full", health["problems"][0])
+        status["last"] = status["last_ok"] = dict(status["last_ok"], at="2020-01-01T00:00:00Z")
+        with open(kanvas.backup_status_path(config["backup"]), "w", encoding="utf-8") as f:
+            json.dump(status, f)
+        self.assertIn("more than 26 hours ago", kanvas.board_health(self.path)["problems"][0])
+        board = self.board()
+        board["automation"]["daily_budget_usd"] = 1
+        board["automation"]["backup"] = False
+        write_board(self.path, board)
+        with mock.patch.object(kanvas, "spent_today", return_value=1.5):
+            kanvas._HEALTH_SPEND.clear()
+            health = kanvas.board_health(self.path)
+        self.assertTrue(health["ok"])
+        self.assertIn("daily budget is spent", health["warnings"][0])
+        rc, out, _ = self.run_cli("health", check=False)
+        self.assertEqual(rc, 0)
+        self.assertIn(": ok", out)
+
+    def test_the_backup_command_makes_lists_verifies_and_restores(self):
+        self.backup_board()
+        _, out, _ = self.run_cli("backup")
+        self.assertIn("restore test passed", out)
+        archive = out.split(":")[0]
+        _, out, _ = self.run_cli("backup", "list")
+        self.assertIn(archive, out)
+        _, out, _ = self.run_cli("backup", "verify", archive)
+        self.assertIn(": ok", out)
+        target = os.path.join(self.dir, "elsewhere")
+        _, out, _ = self.run_cli("backup", "restore", archive, "--to", target)
+        self.assertIn("restored into", out)
+        self.assertTrue(os.path.isfile(os.path.join(target, "kanvas.json")))
+        board = self.board()
+        board["automation"]["backup"] = False
+        write_board(self.path, board)
+        self.assertIn("Backups are off", self.fails("backup"))
+
+    def test_the_dispatcher_makes_the_daily_backup_once_and_jobs_wait_for_the_budget(self):
+        config = self.backup_board(at="00:00")
+        dispatcher = object.__new__(kanvas.AutomationDispatcher)
+        dispatcher.lock, dispatcher.active = threading.Lock(), set()
+        done = threading.Event()
+        with mock.patch.object(kanvas, "make_backup", side_effect=lambda *a: done.set()) as make:
+            dispatcher._start_due_backup(self.path, config)
+            self.assertTrue(done.wait(2))
+        self.assertEqual(make.call_count, 1)
+        kanvas.make_backup(self.path, config)  # recorded today: not due again
+        with mock.patch.object(kanvas, "make_backup") as make:
+            dispatcher._start_due_backup(self.path, config)
+        make.assert_not_called()
+        config["jobs"] = kanvas.job_settings([{"name": "scan", "prompt": "p", "every_hours": 1}])
+        with mock.patch.object(dispatcher, "_budget_spent", return_value=True), mock.patch.object(kanvas, "run_job") as run:
+            dispatcher._start_due_jobs(self.path, config)
+        run.assert_not_called()
+
+    def test_the_bot_alerts_the_owner_once_when_health_turns_bad(self):
+        self.inbox_board()
+        board = self.board()
+        board["automation"]["backup"] = True
+        write_board(self.path, board)
+        bridge, api = self.bridge()
+        with mock.patch.object(kanvas, "board_health", return_value={"problems": [], "warnings": []}):
+            bridge.notify_health()
+        bad = {"problems": ["the last backup failed: disk full"], "warnings": ["the daily budget is spent ($5.00 of $5.00): no new run starts until tomorrow"]}
+        with mock.patch.object(kanvas, "board_health", return_value=bad):
+            bridge.notify_health()
+            bridge.notify_health()
+        texts = [m["text"] for m in api.sent]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(any("disk full" in x for x in texts))
+        self.assertTrue(any("daily budget" in x for x in texts))
+
     def test_usage_needs_automation(self):
         self.assertIn("Automation is not enabled", self.fails("usage"))
 
@@ -5006,6 +5206,18 @@ class ServerTests(TempBoard):
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(json.loads(body)["events"], [{"kind": "text", "text": "Working on it"}])
         self.assertEqual(self.request("GET", f"/{self.name}/api/log/ZZ-99")[0], 404)
+
+    def test_healthz_answers_503_when_something_is_broken(self):
+        status, headers, body = self.request("GET", "/healthz")
+        self.assertEqual(status, 200)
+        info = json.loads(body)
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["boards"][0]["board"], self.name)
+        with mock.patch.object(kanvas, "board_health", return_value={"board": self.name, "ok": False,
+                                                                     "problems": ["the last backup failed: disk full"], "warnings": []}):
+            status, _, body = self.request("GET", "/healthz")
+        self.assertEqual(status, 503)
+        self.assertIn(f"{self.name}: the last backup failed: disk full", json.loads(body)["problems"])
 
     def put_evidence(self, files, task_id="DV-02", folder=os.path.join(".kanvas", "evidence")):
         base = os.path.join(self.dir, folder, task_id)
