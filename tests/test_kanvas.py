@@ -3196,6 +3196,21 @@ class AutomationTests(TempBoard):
         self.assertIn("$ Bash npm test -- news", out)
         self.assertIn("round 1 · running", out)
 
+    def test_following_a_log_reads_each_new_line_once_and_waits_for_a_line_being_written(self):
+        log = os.path.join(self.dir, "run.jsonl")
+        say = lambda text: json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+        with open(log, "w", encoding="utf-8", newline="\n") as f:
+            f.write(say("one") + "\n" + say("two")[:10])
+        events, offset = kanvas.log_events_since(log, 0)
+        self.assertEqual([e["text"] for e in events], ["one"])
+        with open(log, "a", encoding="utf-8", newline="\n") as f:
+            f.write(say("two")[10:] + "\n" + say("three") + "\n")
+        events, offset = kanvas.log_events_since(log, offset)
+        self.assertEqual([e["text"] for e in events], ["two", "three"])
+        self.assertEqual(kanvas.log_events_since(log, offset)[0], [])
+        # Starting in the middle of a line skips it.
+        self.assertEqual([e["text"] for e in kanvas.log_events_since(log, 5)[0]], ["two", "three"])
+
     def test_the_live_log_reads_only_the_runs_folder(self):
         repo = os.path.join(self.dir, "front")
         os.makedirs(repo)

@@ -1692,16 +1692,32 @@ def log_events(path, limit=80):
     """The readable lines of a stream-json run log, oldest first and at most `limit`: how it started, what the agent
     said, the tools it called and how it ended. Tool output is left out, and secret values are masked."""
     try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - LIVE_TAIL_BYTES))
-            data = f.read().decode("utf-8", errors="replace")
+        size = os.path.getsize(path)
     except OSError:
         return []
-    lines = data.splitlines()
-    if size > LIVE_TAIL_BYTES and lines:
-        lines = lines[1:]  # the first line was cut in the middle
+    return log_events_since(path, max(0, size - LIVE_TAIL_BYTES))[0][-limit:]
+
+
+def log_events_since(path, offset):
+    """The readable lines written to a run log from byte `offset` on, and the offset to read from next time. A line
+    still being written is left for the next read; a read that starts inside a line skips that line."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n") + 1
+    text = data[:end].decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if offset and lines:
+        try:
+            with open(path, "rb") as f:
+                f.seek(offset - 1)
+                if f.read(1) != b"\n":
+                    lines = lines[1:]  # the first line was cut in the middle
+        except OSError:
+            pass
     events = []
     for line in lines:
         try:
@@ -1729,7 +1745,7 @@ def log_events(path, limit=80):
                 cost = 0.0
             events.append({"kind": "end", "text": f"{'failed' if event.get('is_error') else 'finished'} · "
                                                  f"{event.get('num_turns') or '?'} turns · ${cost:.2f}"})
-    return [{**e, "text": mask_secrets(e["text"])} for e in events[-limit:]]
+    return [{**e, "text": mask_secrets(e["text"])} for e in events], offset + end
 
 
 def task_log(board, path, task_id, limit=80):
@@ -4684,18 +4700,24 @@ def print_log_events(events):
 def cmd_log(args):
     """The live log of a task's last run; with --follow it keeps printing until the run ends."""
     path = board_path(args)
-    info = task_log(load_board(path), path, args.id, args.lines)
+    board = load_board(path)
+    info = task_log(board, path, args.id, args.lines)
     if not info["log"]:
         raise KanvasError(f"{info['task']} has no run log")
     print(f"{info['task']} · round {info['round']} · {info['status'] or 'no run'} · {info['log']}")
     print_log_events(info["events"])
-    seen = len(info["events"])
-    while args.follow and info["status"] in ("queued", "running"):
+    if not args.follow:
+        return
+    log = os.path.join(automation_config(board, path)["runs"], info["log"])
+    offset = os.path.getsize(log)
+    while info["status"] in ("queued", "running"):
         time.sleep(2)
-        info = task_log(load_board(path), path, args.id, 2000)
-        fresh = info["events"][seen:] if len(info["events"]) >= seen else info["events"]
+        fresh, offset = log_events_since(log, offset)
         print_log_events(fresh)
-        seen = len(info["events"])
+        info = task_log(load_board(path), path, args.id, 1)
+        if info["log"] and info["log"] != os.path.basename(log):
+            log, offset = os.path.join(os.path.dirname(log), info["log"]), 0  # the next round or attempt
+    print_log_events(log_events_since(log, offset)[0])
 
 
 def cmd_jobs(args):
