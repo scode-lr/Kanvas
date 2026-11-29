@@ -2292,7 +2292,8 @@ def run_automation(path, task_id):
             if ok and config["ci"]["enabled"]:
                 ok, ci_text = ensure_checks(path, task, config, role, worktrees, pulls, summary, log)
                 summary += "\n\n" + ci_text
-        finish_automation(path, task_id, ok, summary, pulls, knowledge=knowledge)
+        # A failed round (CI, push) may report no block: the one of the earlier round stays until a round succeeds.
+        finish_automation(path, task_id, ok, summary, pulls, knowledge=knowledge if ok else _KEEP)
     except Exception as e:
         try:
             finish_automation(path, task_id, False, str(e))
