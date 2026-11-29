@@ -812,6 +812,8 @@ def automation_config(board, path):
         "jobs": job_settings(config.get("jobs")),
         "sandbox": sandbox_settings(config.get("sandbox")),
         "backup": backup_settings(config.get("backup"), root),
+        "brain_gate": _flag(config.get("brain_gate"), False, "automation.brain_gate"),
+        "explain_failures": _flag(config.get("explain_failures"), False, "automation.explain_failures"),
         "design": design_settings(config.get("design")),
         "ci": ci_settings(config.get("ci")),
         "max_rounds": _positive_int(config.get("max_rounds"), 3, "automation.max_rounds"),
@@ -1173,7 +1175,7 @@ def job_due(job, last, now=None):
     return now >= slot and (previous is None or previous < slot)
 
 
-def job_prompt(board, config, job):
+def job_prompt(board, config, job, tools=True):
     tasks = "\n".join(f"- {t['id']} [{t['state']}] {t['title']}" for t in board["tasks"]
                       if t["state"] not in ("done", "production", "discarded"))[:12000] or "(none)"
     groups = "\n".join(f"- {g['id']}: {g['name']}" for g in board["groups"]) or "(none)"
@@ -1184,7 +1186,7 @@ def job_prompt(board, config, job):
 The job:
 {job['prompt']}
 
-The project is in {config['root']}. {docs}Read only what the job needs.
+{f"The project is in {config['root']}. {docs}Read only what the job needs." if tools else "You cannot open files: everything you have is in this message."}
 
 Groups:
 {groups}
@@ -1260,9 +1262,27 @@ def run_job(path, name):
     # Whatever the role allows, a job only reads.
     role = {**role, "allowed_tools": [t for t in role.get("allowed_tools") or JOB_TOOLS if t in JOB_TOOLS] or list(JOB_TOOLS),
             "disallowed_tools": list(CLAUDE_DISALLOWED_TOOLS) + ["Bash", "Edit", "Write", "NotebookEdit"]}
-    brain = refresh_brain(config)
     os.makedirs(config["runs"], exist_ok=True)
     log = os.path.join(config["runs"], f"_job-{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.jsonl")
+    if role.get("engine") == "ollama":
+        # A local model cannot read files: it works from the board alone, which suits triage.
+        record = {"at": now_iso(), "log": os.path.basename(log), "cost": 0.0, "proposed": [], "noted": []}
+        try:
+            text, data, _ = ask_model(config, job["role"], job_prompt(board, config, job, tools=False), log, "json", role=role)
+            reply = clean_job_reply(data, board, job["max_items"])
+            if reply is None:
+                record["summary"] = "failed: the job returned no json"
+            else:
+                record["proposed"], record["noted"] = apply_job_reply(path, job, reply)
+                record["summary"] = reply["summary"] or "done"
+        except KanvasError as e:
+            record["summary"] = f"failed: {e}"
+        with JOBS_LOCK:
+            state = jobs_state(config)
+            state[name] = record
+            write_text_atomic(jobs_state_path(config), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+        return record
+    brain = refresh_brain(config)
     folders = [{"worktree": config["root"]}] + ([{"worktree": brain["path"]}] if brain else [])
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     started = now_iso()
@@ -1636,10 +1656,217 @@ DEFAULT_AGENTS = {
     # Keeps the documentation repository in step with an accepted task; it only edits documentation, so it needs no shell.
     "curator": {"agent": "brain-curator", "model": "haiku", "effort": "low", "max_turns": 15, "timeout_minutes": 15,
                 "max_budget_usd": 0.5, "allowed_tools": ["Read", "Edit", "Write", "Glob", "Grep"]},
+    # Single-shot roles: Factory gives them the whole context and they answer, with no tools. They suit a local model
+    # (`"engine": "ollama"`) once `kanvas bench` shows it does as well as haiku. `gate` decides whether an accepted task
+    # needs a documentation update (`automation.brain_gate`); `explainer` says in a few lines why a run stopped
+    # (`automation.explain_failures`).
+    "gate": {"model": "haiku", "effort": "low", "max_turns": 2, "timeout_minutes": 5, "max_budget_usd": 0.1, "allowed_tools": []},
+    "explainer": {"model": "haiku", "effort": "low", "max_turns": 2, "timeout_minutes": 5, "max_budget_usd": 0.1, "allowed_tools": []},
     # Runs the scheduled jobs (`automation.jobs`): it reads the project and answers what to propose or note, nothing else.
     "scout": {"model": "haiku", "effort": "low", "max_turns": 15, "timeout_minutes": 10, "max_budget_usd": 0.3,
               "allowed_tools": ["Read", "Glob", "Grep"]},
 }
+
+
+ENGINES = ("claude", "ollama")
+OLLAMA_URL = "http://127.0.0.1:11434"
+# One local inference at a time: on a CPU two at once are each slower than both in a row, and they share the memory.
+OLLAMA_LOCK = threading.Semaphore(1)
+_THINKING = re.compile(r"<think>.*?</think>", re.S)
+# A single-shot answer is short; the cap bounds a model that rambles (or reasons aloud) on a slow CPU.
+OLLAMA_MAX_TOKENS = 768
+
+
+def ollama_url(role):
+    return str(role.get("ollama_url") or os.environ.get("KANVAS_OLLAMA_URL") or OLLAMA_URL).rstrip("/")
+
+
+def ollama_chat(role, prompt, schema=None, timeout=300):
+    """One answer of an Ollama model (POST /api/chat, not streamed). `schema` asks for JSON: a JSON schema or "json".
+    Thinking is turned off, since on a CPU it costs minutes; a model that cannot think is asked again without it."""
+    body = {"model": role["model"], "messages": [{"role": "user", "content": prompt}], "stream": False,
+            "options": {"temperature": 0, "num_predict": OLLAMA_MAX_TOKENS, **(role.get("options") or {})},
+            "keep_alive": role.get("keep_alive") or "15m"}
+    if schema is not None:
+        body["format"] = schema
+    think = role.get("think", False)
+
+    def post(payload):
+        request = urllib.request.Request(ollama_url(role) + "/api/chat", data=json.dumps(payload).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+        with LOCAL.open(request, timeout=timeout) as answer:
+            return json.loads(answer.read().decode("utf-8"))
+
+    with OLLAMA_LOCK:
+        try:
+            return post({**body, "think": think})
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")
+            if e.code == 400 and "think" in detail.lower():
+                return post(body)
+            raise KanvasError(f"Ollama refused the request ({e.code}): {_clip(detail, 300)}")
+
+
+def _model_json(text, schema):
+    """The JSON object an answer holds: the whole answer when JSON was asked for, else the fenced block that ends it."""
+    if schema is not None:
+        try:
+            data = json.loads(text)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            pass
+    data = split_assist_reply(text)[1]
+    if data is None and "{" in text:
+        try:
+            data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except ValueError:
+            data = None
+    return data if isinstance(data, dict) else None
+
+
+def ask_model(config, role_name, prompt, log, schema=None, role=None):
+    """One single-shot answer of an agent role, with no tools: the prompt carries all the context. The role's engine is
+    Claude Code (`claude -p` with every tool off) or a local Ollama model. Either way `log` gets a stream-json `result`
+    event, so `kanvas usage` and the daily budget read it. Returns (text, json object or None, seconds)."""
+    role = role if role is not None else config["agents"].get(role_name)
+    if role is None:
+        raise KanvasError(f"The board does not define the agent role {role_name}")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    started = time.monotonic()
+    limit = (role.get("timeout_minutes") or 5) * 60
+    if role.get("engine") == "ollama":
+        try:
+            data = ollama_chat(role, prompt, schema, timeout=limit)
+        except (urllib.error.URLError, OSError, ValueError, KanvasError) as e:
+            with open(log, "w", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": str(e), "num_turns": 1,
+                                    "total_cost_usd": 0, "engine": "ollama", "modelUsage": {f"ollama:{role['model']}": {}}}) + "\n")
+            raise KanvasError(f"Ollama at {ollama_url(role)} did not answer with {role['model']}: {e}")
+        message = data.get("message") if isinstance(data.get("message"), dict) else {}
+        text = _THINKING.sub("", str(message.get("content") or "")).strip()
+        seconds = time.monotonic() - started
+        with open(log, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text, "num_turns": 1,
+                                "total_cost_usd": 0, "duration_ms": int(seconds * 1000), "engine": "ollama",
+                                "usage": {"input_tokens": data.get("prompt_eval_count") or 0,
+                                          "output_tokens": data.get("eval_count") or 0},
+                                "modelUsage": {f"ollama:{role['model']}": {}}}, ensure_ascii=False) + "\n")
+        return text, _model_json(text, schema), seconds
+    command = claude_command(config, [{"worktree": config["root"]}], {**role, "allowed_tools": [], "disallowed_tools": []})
+    if "--tools" not in command:
+        command += ["--tools", ""]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    with open(log, "w", encoding="utf-8", newline="\n") as output:
+        proc = agent_run(command, input=prompt, text=True, encoding="utf-8", errors="replace", stdout=output,
+                         stderr=subprocess.STDOUT, creationflags=flags, cwd=config["root"], env=agent_environment(),
+                         limits=agent_limits(config, role))
+    result = read_result(log)
+    if stop_text(proc) or result is None or proc.returncode or result.get("is_error"):
+        raise KanvasError(f"{role_name} did not answer: " + (stop_text(proc) or _clip(str((result or {}).get("result")
+                                                                                         or f"exit code {proc.returncode}"), 300)))
+    text = str(result.get("result") or "").strip()
+    return text, _model_json(text, schema), time.monotonic() - started
+
+
+GATE_SCHEMA = {"type": "object", "properties": {"update": {"type": "boolean"}, "reason": {"type": "string"},
+                                                "facts": {"type": "array", "items": {"type": "string"}}},
+               "required": ["update", "reason", "facts"]}
+
+
+def gate_prompt(task, summary, changes, index):
+    definition = task.get("definition") if isinstance(task.get("definition"), dict) else {}
+    return f"""You decide whether an accepted change needs the project documentation (the brain) updated. The brain holds durable facts: what each module does and its rules, routes, fields, roles, commands, decisions (ADRs) and operations. It does not record refactors, tests, styling, small fixes that keep the documented behaviour, or how a task went.
+
+Task {task['id']}: {task['title']}
+Outcome: {_clip(definition.get('outcome') or task.get('desc'), 1500) or '(none)'}
+
+What the implementer reported:
+{_clip(summary, 4000) or '(nothing)'}
+
+Files changed:
+{_clip(changes, 3000) or '(unknown)'}
+
+The brain's index:
+{_clip(index, 3000) or '(unknown)'}
+
+Answer only with a JSON object: {{"update": true or false, "reason": "<one sentence>", "facts": ["<module or ADR>: <durable fact to document>"]}}. "facts" is empty when "update" is false."""
+
+
+def _changes_stat(text):
+    """The `--stat` part of each repository in a saved changes file, without the diffs."""
+    out = []
+    for block in str(text or "").split("\n## ")[0:]:
+        head, _, rest = block.partition("\n\n")
+        stat = rest.split("\n\ndiff --git", 1)[0].split("\ndiff --git", 1)[0]
+        out.append(f"{head.lstrip('# ').strip()}:\n{stat.strip()}")
+    return "\n\n".join(x for x in out if x.strip())
+
+
+def gate_task(path, task_id):
+    """The brain gate: asks the `gate` role whether an accepted task that gave no Knowledge block needs the brain
+    updated, and records its answer as the task's Knowledge (its facts, or none), which the curator then follows.
+    When the role cannot answer, the task keeps no answer and the curator runs as before."""
+    board = load_board(path)
+    config = automation_config(board, path)
+    task = find_task(board, task_id)
+    run = ((task.get("work") or {}).get("automation")) or {}
+    try:
+        with open(changes_path(config, task_id), encoding="utf-8") as f:
+            changes = _changes_stat(f.read())
+    except OSError:
+        changes = ""
+    brain = brain_folder(config)
+    try:
+        with open(os.path.join(brain, "README.md"), encoding="utf-8") as f:
+            index = f.read()
+    except (OSError, TypeError):
+        index = ""
+    role = config["agents"]["gate"]
+    log = run_log_path(config, task_id, run.get("round") or 1, "gate")
+    model = role.get("model") or ""
+    try:
+        _, data, seconds = ask_model(config, "gate", gate_prompt(task, run.get("summary"), changes, index), log, GATE_SCHEMA)
+        if not isinstance(data, dict) or not isinstance(data.get("update"), bool):
+            raise KanvasError("it gave no decision")
+        record = {"update": data["update"], "reason": _clip(str(data.get("reason") or ""), 400),
+                  "engine": role.get("engine") or "claude", "model": model, "seconds": round(seconds, 1)}
+        facts = [_clip(str(x), 400) for x in data.get("facts") or [] if str(x).strip()][:10] if data["update"] else []
+    except KanvasError as e:
+        record, facts = {"error": _clip(str(e), 400), "engine": role.get("engine") or "claude", "model": model}, None
+
+    def op(fresh):
+        t = find_task(fresh, task_id)
+        r = ((t.get("work") or {}).get("automation")) or {}
+        if t.get("curated") or "knowledge" in r or "gate" in r:
+            return None
+        r["gate"] = record
+        if facts is not None:
+            r["knowledge"] = facts if record["update"] else []
+            if record["update"] and not facts:
+                r.pop("knowledge")  # an update with no facts named: the curator works from the summary
+        verdict = ("needs a documentation update" if record.get("update") else "needs no documentation update"
+                   ) if "error" not in record else f"could not decide ({record['error']})"
+        add_note(t, f"Brain gate ({record['engine']} {model}): {verdict}." + (f" {record['reason']}" if record.get("reason") else ""), "kanvas")
+        return t
+    mutate(path, op)
+    return record
+
+
+EXPLAIN_EVENTS = 40
+
+
+def explain_failure(config, task_id, round_no, summary, log):
+    """A few lines, from the `explainer` role, on why a run stopped and what would unblock it, from its summary and the
+    end of its log. "" when the role cannot answer: the run's own summary stays as it is."""
+    events = "\n".join(f"{e['kind']}: {e['text']}" for e in log_events(log, EXPLAIN_EVENTS)) if log else ""
+    prompt = (f"A Factory agent run stopped without finishing. In at most three short lines, in the language of the "
+              f"report, say what went wrong and what the owner can do. No preamble, no markdown headings.\n\n"
+              f"Report:\n{_clip(mask_secrets(summary), 3000)}\n\nEnd of the run's log:\n{_clip(events, 6000) or '(none)'}")
+    try:
+        text, _, _ = ask_model(config, "explainer", prompt, run_log_path(config, task_id, round_no, "explain"))
+    except KanvasError:
+        return ""
+    return _clip(mask_secrets(text), 600)
 
 
 def agent_roles(value):
@@ -1657,6 +1884,15 @@ def agent_roles(value):
             raise KanvasError(f"automation.agents.{name}.model must be a model name")
         if role.get("agent") is not None and not isinstance(role["agent"], str):
             raise KanvasError(f"automation.agents.{name}.agent must be the name of a Claude Code agent")
+        if role.get("engine", "claude") not in ENGINES:
+            raise KanvasError(f"automation.agents.{name}.engine must be one of {', '.join(ENGINES)}")
+        if role.get("engine") == "ollama":
+            if not isinstance(role.get("model"), str) or not role["model"].strip():
+                raise KanvasError(f"automation.agents.{name}.model must name an Ollama model, such as qwen3:4b")
+            if role.get("options") is not None and not isinstance(role["options"], dict):
+                raise KanvasError(f"automation.agents.{name}.options must be an object of Ollama options")
+            if role.get("ollama_url") is not None and not str(role["ollama_url"]).startswith(("http://", "https://")):
+                raise KanvasError(f"automation.agents.{name}.ollama_url must start with http:// or https://")
         if role.get("effort") is not None and role["effort"] not in EFFORT_LEVELS:
             raise KanvasError(f"automation.agents.{name}.effort must be one of {', '.join(EFFORT_LEVELS)}")
         if role.get("max_turns") is not None:
@@ -1962,7 +2198,7 @@ def refresh_brain(config):
 # Every run keeps its own log: `<task>-r<round>[-<attempt>][-ci<n>][-<kind>].jsonl`. A scheduled job's is
 # `_job-<name>-<stamp>.jsonl`. Old boards have `<task>.jsonl`, which still reads as the task's.
 LOG_NAME = re.compile(r"^(?P<slug>.+?)(?:-r(?P<round>\d+)(?:-(?P<attempt>\d+))?)?(?:-ci(?P<ci>\d+))?"
-                      r"(?:-(?P<kind>review-strong|review|design|po))?$")
+                      r"(?:-(?P<kind>review-strong|review|design|po|gate|explain))?$")
 JOB_LOG = re.compile(r"^_job-(?P<name>[a-z0-9][a-z0-9_-]*)-\d{8}-\d{6}$")
 
 
@@ -2194,6 +2430,9 @@ def claude_command(config, worktrees, role=None):
     Unless `automation.lean` is false, the agent starts with only what it needs: no MCP servers, only the project's
     settings and only its own tools. Every turn of a run re-reads that start, so a smaller one makes each turn cheaper."""
     role = role or {}
+    if role.get("engine") == "ollama":
+        raise KanvasError(f"A role on Ollama ({role.get('model')}) has no tools, so it cannot run as an agent: use it "
+                          "only for the single-shot roles (gate, explainer) and for scheduled jobs")
 
     def pick(key):
         return role[key] if role.get(key) is not None else config.get(key)
@@ -2931,6 +3170,10 @@ def run_automation(path, task_id):
             if ok and config["ci"]["enabled"]:
                 ok, ci_text = ensure_checks(path, task, config, role, worktrees, pulls, summary, log)
                 summary += "\n\n" + ci_text
+        if not ok and config["explain_failures"]:
+            short = explain_failure(config, task_id, round_no, summary, log)
+            if short:
+                summary = f"In short: {short}\n\n{summary}"
         # A failed round (CI, push) may report no block: the one of the earlier round stays until a round succeeds.
         finish_automation(path, task_id, ok, summary, pulls, knowledge=knowledge if ok else _KEEP)
     except Exception as e:
@@ -4954,8 +5197,10 @@ def usage_runs(board, config):
         stem = name[:-len(".jsonl")]
         job = JOB_LOG.match(stem)
         parts = LOG_NAME.match(stem)
-        roles = {"review-strong": "reviewer-strong", "review": "reviewer", "design": "designer", "po": "po"}
-        reviewer = "scout" if job else roles.get(parts.group("kind") or "")
+        roles = {"review-strong": "reviewer-strong", "review": "reviewer", "design": "designer", "po": "po",
+                 "gate": "gate", "explain": "explainer"}
+        job_roles = {j["name"]: j["role"] for j in config.get("jobs") or []}
+        reviewer = job_roles.get(job.group("name"), "scout") if job else roles.get(parts.group("kind") or "")
         if not job and stem not in tasks:
             stem = parts.group("slug")
         task = None if job else tasks.get(stem)
@@ -5147,6 +5392,100 @@ def cmd_backup(args):
         print(f"  {text}")
     if not check["ok"]:
         raise SystemExit(1)
+
+
+def bench_candidate(spec):
+    """A role to benchmark, from `claude:<model>` or `ollama:<model>` (a bare name is a Claude model)."""
+    engine, _, model = spec.partition(":") if spec.split(":", 1)[0] in ENGINES else ("claude", "", spec)
+    if not model:
+        raise KanvasError(f"Name a model: {spec}")
+    base = {"effort": "low", "max_turns": 2, "timeout_minutes": 10, "max_budget_usd": 0.2, "allowed_tools": []}
+    return {**base, "model": model} if engine == "claude" else {**base, "engine": "ollama", "model": model}
+
+
+def bench_score(kind, case, data, text):
+    """How well one answer does: for `gate`, 1 when the decision is the expected one; for `explain`, the share of the
+    expected facts the answer names (case-insensitive)."""
+    if kind == "gate":
+        return 1.0 if isinstance(data, dict) and data.get("update") is case["expect"] else 0.0
+    wanted = [str(x).lower() for x in case.get("expect") or []]
+    found = sum(1 for x in wanted if x in str(text or "").lower())
+    return found / len(wanted) if wanted else 0.0
+
+
+def bench_prompt(kind, case):
+    if kind == "gate":
+        return gate_prompt({"id": case["id"], "title": case["title"], "definition": {"outcome": case.get("outcome", "")}},
+                           case["summary"], case.get("changes", ""), case.get("index", "")), GATE_SCHEMA
+    return (f"A Factory agent run stopped without finishing. In at most three short lines, in the language of the "
+            f"report, say what went wrong and what the owner can do. No preamble, no markdown headings.\n\n"
+            f"Report:\n{case['summary']}\n\nEnd of the run's log:\n{case.get('log', '(none)')}"), None
+
+
+def run_bench(path, kind, cases, candidates, out):
+    """Runs every case through every candidate, one at a time, and returns the rows: case, candidate, score, seconds,
+    cost and the answer. Each answer's log goes to `out`."""
+    board = load_board(path)
+    config = automation_config(board, path) or {"root": os.path.dirname(os.path.abspath(path)), "lean": True,
+                                                  "allowed_tools": [], "disallowed_tools": [], "agents": {}}
+    rows = []
+    for spec in candidates:
+        role = bench_candidate(spec)
+        for i, case in enumerate(cases):
+            prompt, schema = bench_prompt(kind, case)
+            log = os.path.join(out, f"_bench-{kind}-{automation_slug(spec)}-{i + 1}.jsonl")
+            try:
+                text, data, seconds = ask_model(config, kind, prompt, log, schema, role=role)
+                error = ""
+            except KanvasError as e:
+                text, data, seconds, error = "", None, 0.0, str(e)
+            result = read_result(log) or {}
+            rows.append({"case": case["id"], "candidate": spec, "score": bench_score(kind, case, data, text),
+                         "missed": kind == "gate" and case.get("expect") is True and not (isinstance(data, dict) and data.get("update") is True),
+                         "seconds": round(seconds, 1), "cost": float(result.get("total_cost_usd") or 0),
+                         "answer": _clip(text, 400), "error": _clip(error, 300)})
+    return rows
+
+
+def bench_report(kind, rows):
+    # For the gate the harmful mistake is a missed update (the documentation goes stale); an extra one only runs the curator.
+    lines = [f"# Benchmark: {kind}", "", "| Candidate | Score | Mean seconds | Max seconds | Cost (USD) | Errors | Missed updates |",
+             "|---|---|---|---|---|---|---|"]
+    for spec in dict.fromkeys(r["candidate"] for r in rows):
+        mine = [r for r in rows if r["candidate"] == spec]
+        ok = [r for r in mine if not r["error"]]
+        lines.append(f"| {spec} | {sum(r['score'] for r in mine) / len(mine):.0%} | "
+                     f"{(sum(r['seconds'] for r in ok) / len(ok)) if ok else 0:.1f} | {max([r['seconds'] for r in ok] or [0]):.1f} | "
+                     f"{sum(r['cost'] for r in mine):.3f} | {len(mine) - len(ok)} | "
+                     + (f"{sum(1 for r in mine if r.get('missed'))} |" if kind == "gate" else "- |"))
+    lines += ["", "| Case | " + " | ".join(dict.fromkeys(r["candidate"] for r in rows)) + " |",
+              "|---|" + "---|" * len(dict.fromkeys(r["candidate"] for r in rows))]
+    for case in dict.fromkeys(r["case"] for r in rows):
+        cells = [f"{r['score']:.0%}" + (" (error)" if r["error"] else "") for r in rows if r["case"] == case]
+        lines.append(f"| {case} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_bench(args):
+    """Benchmarks single-shot roles on fixed cases, a local model against a Claude one, before a role moves to Ollama."""
+    path = board_path(args)
+    try:
+        with open(args.cases, encoding="utf-8") as f:
+            cases = json.load(f)
+    except (OSError, ValueError) as e:
+        raise KanvasError(f"Cannot read the cases in {args.cases}: {e}")
+    if not isinstance(cases, list) or not cases:
+        raise KanvasError("The cases file must be a JSON list of cases")
+    out = args.out or os.path.join(os.path.dirname(os.path.abspath(path)), ".kanvas", "runs")
+    os.makedirs(out, exist_ok=True)
+    rows = run_bench(path, args.kind, cases, [c.strip() for c in args.candidates.split(",") if c.strip()], out)
+    report = bench_report(args.kind, rows)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    with open(os.path.join(out, f"_bench-{args.kind}-{stamp}.json"), "w", encoding="utf-8") as f:
+        json.dump(rows, f, indent=2, ensure_ascii=False)
+    with open(os.path.join(out, f"_bench-{args.kind}-{stamp}.md"), "w", encoding="utf-8") as f:
+        f.write(report)
+    print(report)
 
 
 def cmd_note(args):
@@ -6152,6 +6491,9 @@ class AutomationDispatcher:
             if (config["curator"]["enabled"] and CURATOR_REPOSITORY in config["repositories"] and task.get("state") == "done"
                     and not task.get("curated") and run.get("status") == "completed"
                     and task_repository_ids(task) and CURATOR_REPOSITORY not in task_repository_ids(task)):
+                if config["brain_gate"] and "knowledge" not in run and "gate" not in run:
+                    self._start_gate(path, task["id"])
+                    continue
                 curate_task(path, task["id"])
                 continue
             if (config["review"]["enabled"] and task.get("state") == "review" and run.get("status") == "completed"
@@ -6241,6 +6583,25 @@ class AutomationDispatcher:
                         self.active.discard(key)
 
             threading.Thread(target=execute, name=f"kanvas-{task['id']}", daemon=True).start()
+
+    def _start_gate(self, path, task_id):
+        """Asks the brain gate about an accepted task, once at a time; the curator follows its answer on a later pass."""
+        token = ("gate", os.path.normcase(os.path.abspath(path)), task_id.upper())
+        with self.lock:
+            if token in self.active:
+                return
+            self.active.add(token)
+
+        def execute():
+            try:
+                gate_task(path, task_id)
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self.active.discard(token)
+
+        threading.Thread(target=execute, name=f"kanvas-gate-{task_id}", daemon=True).start()
 
     def _start_due_backup(self, path, config):
         """Makes the daily backup of the board, with its restore test, once its time has passed."""
@@ -8402,6 +8763,12 @@ def build_parser():
     p.add_argument("action", nargs="?", choices=("now", "list", "verify", "restore"), default="now")
     p.add_argument("archive", nargs="?")
     p.add_argument("--to", help="an empty folder to restore into (never the live board)")
+    p = add("bench", cmd_bench, "benchmark a single-shot role (gate, explain) on fixed cases: a local model against Claude")
+    p.add_argument("kind", choices=("gate", "explain"))
+    p.add_argument("--cases", required=True, help="a JSON list of cases (see bench/ in the Kanvas repository)")
+    p.add_argument("--candidates", default="claude:haiku,ollama:qwen3:4b",
+                   help="comma-separated claude:<model> and ollama:<model> (default claude:haiku,ollama:qwen3:4b)")
+    p.add_argument("--out", help="folder for the logs and the report (default .kanvas/runs)")
     p = add("usage", cmd_usage, "turns, cost and tokens of every automated run, per task, agent role and model")
     p.add_argument("--json", action="store_true", help="print the rows as JSON")
     p = add("note", cmd_note, "append a note to a task (keeps the description intact)")

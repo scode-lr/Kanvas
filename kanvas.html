@@ -4228,7 +4228,7 @@ const moveTo = (t, state) => undoable(ops.state(t.id, seenOf(t), state), moveWor
 const unlink = (id, dep) => undoable(ops.removeDep(id, dep), `${id} no longer waits for ${dep}`);
 
 // The built-in agent roles, which kanvas.py has too; the board's automation.agents changes and adds to them.
-const DEFAULT_AGENT_ROLES = { implementer: { model: "sonnet" }, complex: { model: "opus" }, reviewer: { model: "haiku" }, "reviewer-strong": { model: "sonnet" }, curator: { model: "haiku" }, designer: { model: "sonnet" }, po: { model: "sonnet" }, scout: { model: "haiku" } };
+const DEFAULT_AGENT_ROLES = { implementer: { model: "sonnet" }, complex: { model: "opus" }, reviewer: { model: "haiku" }, "reviewer-strong": { model: "sonnet" }, curator: { model: "haiku" }, designer: { model: "sonnet" }, po: { model: "sonnet" }, gate: { model: "haiku" }, explainer: { model: "haiku" }, scout: { model: "haiku" } };
 
 function agentRoles() {
   const given = board.automation?.agents && typeof board.automation.agents === "object" ? board.automation.agents : {};
