@@ -15,6 +15,7 @@ import errno
 import base64
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -26,6 +27,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -808,9 +810,13 @@ def automation_config(board, path):
         "curator": curator_settings(config.get("curator")),
         "brain": brain_settings(config.get("brain")),
         "jobs": job_settings(config.get("jobs")),
+        "sandbox": sandbox_settings(config.get("sandbox")),
+        "backup": backup_settings(config.get("backup"), root),
         "design": design_settings(config.get("design")),
         "ci": ci_settings(config.get("ci")),
         "max_rounds": _positive_int(config.get("max_rounds"), 3, "automation.max_rounds"),
+        "max_parallel": _positive_int(config.get("max_parallel"), None, "automation.max_parallel"),
+        "daily_budget_usd": _positive_number(config.get("daily_budget_usd"), None, "automation.daily_budget_usd"),
         "timeout_minutes": _positive_int(config.get("timeout_minutes"), None, "automation.timeout_minutes"),
         "idle_minutes": _positive_int(config.get("idle_minutes"), None, "automation.idle_minutes"),
         "max_turns": config.get("max_turns"),
@@ -860,6 +866,276 @@ def job_settings(value):
         jobs.append({"name": name, "prompt": job["prompt"].strip(), "at": at, "every_hours": every, "role": role,
                      "max_items": items, "enabled": _flag(job.get("enabled"), True, f"automation.jobs.{name}.enabled")})
     return jobs
+
+
+def _string_list(value, name):
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(x, str) and x.strip() for x in value):
+        raise KanvasError(f"{name} must be a list of text")
+    return [x.strip() for x in value]
+
+
+def sandbox_settings(value):
+    """`automation.sandbox`: runs the agents' Bash commands inside Claude Code's sandbox (bubblewrap on Linux, Seatbelt
+    on macOS): writes only in the worktrees, network only to `allowed_domains`. It is strict: the run fails rather than
+    run a command unsandboxed, and the agent cannot ask to leave the sandbox. Off by default."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise KanvasError("automation.sandbox must be true, false or an object")
+    if not _flag(value.get("enabled"), True, "automation.sandbox.enabled"):
+        return None
+    return {"allowed_domains": _string_list(value.get("allowed_domains"), "automation.sandbox.allowed_domains"),
+            "excluded_commands": _string_list(value.get("excluded_commands"), "automation.sandbox.excluded_commands"),
+            "allow_write": _string_list(value.get("allow_write"), "automation.sandbox.allow_write"),
+            "weaker_nested": _flag(value.get("weaker_nested"), False, "automation.sandbox.weaker_nested")}
+
+
+def sandbox_claude_settings(sandbox):
+    """The `--settings` Claude Code gets for a sandboxed run."""
+    settings = {"enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True,
+                "allowUnsandboxedCommands": False,
+                "network": {"allowedDomains": sandbox["allowed_domains"], "strictAllowlist": True}}
+    if sandbox["excluded_commands"]:
+        settings["excludedCommands"] = sandbox["excluded_commands"]
+    if sandbox["allow_write"]:
+        settings["filesystem"] = {"allowWrite": sandbox["allow_write"]}
+    if sandbox["weaker_nested"]:
+        settings["enableWeakerNestedSandbox"] = True
+    return {"sandbox": settings}
+
+
+def sandbox_problem(sandbox):
+    """Why the sandbox cannot run on this computer, or "" when it can as far as Factory can tell."""
+    if not sandbox:
+        return ""
+    if os.name == "nt":
+        return "Claude Code has no Bash sandbox on Windows; run Factory on Linux or macOS, or turn automation.sandbox off"
+    if sys.platform.startswith("linux"):
+        missing = [x for x in ("bwrap", "socat") if not shutil.which(x)]
+        if missing:
+            return f"the Bash sandbox needs {' and '.join(missing)} (packages bubblewrap and socat)"
+    return ""
+
+
+BACKUP_KEEP = 14
+
+
+def backup_settings(value, root):
+    """`automation.backup`: a daily copy of the board and Factory's small state, checked by restoring it into an empty
+    folder right after it is written. `true`, or an object with `at` ("HH:MM", default "03:30"), `folder` (default
+    `.kanvas/backups`, relative to the project root) and `keep` (default 14). Off by default."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise KanvasError("automation.backup must be true, false or an object")
+    if not _flag(value.get("enabled"), True, "automation.backup.enabled"):
+        return None
+    at = value.get("at", "03:30")
+    if not (isinstance(at, str) and JOB_AT.match(at)):
+        raise KanvasError("automation.backup.at must be a time such as \"03:30\"")
+    folder = value.get("folder", os.path.join(".kanvas", "backups"))
+    if not isinstance(folder, str) or not folder.strip():
+        raise KanvasError("automation.backup.folder must be a folder")
+    return {"at": at, "folder": os.path.abspath(os.path.join(root, folder)),
+            "keep": _positive_int(value.get("keep"), BACKUP_KEEP, "automation.backup.keep")}
+
+
+def backup_members(path, config):
+    """What a backup holds, as [(name in the archive, file)]: the board, the jobs' state and the chats. Never the run
+    logs, worktrees or evidence (large and temporary), and never a token (Telegram, inbox)."""
+    members = [("kanvas.json", path)]
+    jobs = jobs_state_path(config)
+    if os.path.isfile(jobs):
+        members.append(("runs/_jobs.json", jobs))
+    chats = os.path.join(config["root"], ".kanvas", "chats")
+    for name in sorted(os.listdir(chats)) if os.path.isdir(chats) else []:
+        if name.endswith(".json") and os.path.isfile(os.path.join(chats, name)):
+            members.append((f"chats/{name}", os.path.join(chats, name)))
+    return members
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def backup_status_path(backup):
+    return os.path.join(backup["folder"], "_status.json")
+
+
+def backup_status(config):
+    try:
+        with open(backup_status_path(config["backup"]), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def backup_archives(backup):
+    folder = backup["folder"]
+    return sorted(os.path.join(folder, n) for n in (os.listdir(folder) if os.path.isdir(folder) else [])
+                  if n.startswith("kanvas-") and n.endswith(".tar.gz"))
+
+
+def verify_backup(archive, target=None):
+    """The restore test: extracts the archive into an empty folder (a temporary one unless `target`), checks every file
+    against the manifest and that the board loads without errors. Returns {"ok", "problems", "tasks", "files"}."""
+    problems, tasks, files = [], 0, 0
+    folder = target or tempfile.mkdtemp(prefix="kanvas-restore-")
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            names = tar.getnames()
+            for name in names:
+                if name.startswith(("/", "\\")) or ".." in name.replace("\\", "/").split("/"):
+                    raise KanvasError(f"unsafe path in the archive: {name}")
+            try:
+                tar.extractall(folder, filter="data")
+            except TypeError:  # Python before the extraction filters
+                tar.extractall(folder)
+        with open(os.path.join(folder, "MANIFEST.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        for name, digest in sorted((manifest.get("files") or {}).items()):
+            try:
+                with open(os.path.join(folder, *name.split("/")), "rb") as f:
+                    if _sha256(f.read()) != digest:
+                        problems.append(f"{name} does not match its checksum")
+            except OSError:
+                problems.append(f"{name} is missing")
+            files += 1
+        board = load_board(os.path.join(folder, "kanvas.json"))
+        errors = structural_errors(board)
+        if errors:
+            problems.append("the board has errors: " + "; ".join(errors[:3]))
+        tasks = len(board["tasks"])
+        if tasks != manifest.get("tasks"):
+            problems.append(f"the board has {tasks} tasks, the manifest says {manifest.get('tasks')}")
+    except (OSError, ValueError, KanvasError, tarfile.TarError) as e:
+        problems.append(str(e) or type(e).__name__)
+    finally:
+        if target is None:
+            shutil.rmtree(folder, ignore_errors=True)
+    return {"ok": not problems, "problems": problems, "tasks": tasks, "files": files}
+
+
+BACKUP_LOCK = threading.Lock()
+
+
+def make_backup(path, config):
+    """Writes one backup now (the board read under its lock, so it is never half written), checks it with a restore
+    test, keeps the newest `keep` archives and records the outcome in the folder's _status.json."""
+    backup = config["backup"]
+    if not backup:
+        raise KanvasError("Backups are off: set automation.backup to true or to an object")
+    with BACKUP_LOCK:
+        if not os.path.isdir(backup["folder"]):
+            os.makedirs(backup["folder"], mode=0o700)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive = os.path.join(backup["folder"], f"kanvas-{automation_slug(board_name(path))}-{stamp}.tar.gz")
+        record = {"at": now_iso(), "archive": os.path.basename(archive)}
+        try:
+            contents = []
+            for name, source in backup_members(path, config):
+                if name == "kanvas.json":
+                    with locked(path):
+                        with open(source, "rb") as f:
+                            data = f.read()
+                else:
+                    with open(source, "rb") as f:
+                        data = f.read()
+                contents.append((name, data))
+            board = parse_board(contents[0][1].decode("utf-8"))
+            manifest = {"kanvas": VERSION, "created": record["at"], "board": board_name(path), "tasks": len(board["tasks"]),
+                        "files": {name: _sha256(data) for name, data in contents}}
+            contents.append(("MANIFEST.json", (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")))
+            partial = archive + ".part"
+            # Only its owner may read it, from the first byte written.
+            with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600), "wb") as raw:
+                with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+                    for name, data in contents:
+                        info = tarfile.TarInfo(name)
+                        info.size, info.mtime, info.mode = len(data), int(time.time()), 0o600
+                        tar.addfile(info, io.BytesIO(data))
+            os.replace(partial, archive)
+            check = verify_backup(archive)
+            record.update(ok=check["ok"], problems=check["problems"], tasks=check["tasks"], size=os.path.getsize(archive))
+            for old in backup_archives(backup)[:-backup["keep"]]:
+                os.remove(old)
+        except (OSError, ValueError, KanvasError, tarfile.TarError) as e:
+            record.update(ok=False, problems=[str(e) or type(e).__name__])
+        status = backup_status(config)
+        status["last"] = record
+        if record.get("ok"):
+            status["last_ok"] = record
+        write_text_atomic(backup_status_path(backup), json.dumps(status, indent=2, ensure_ascii=False) + "\n")
+        return record
+
+
+def restore_backup(archive, target):
+    """Restores an archive into an empty folder, checked like the nightly restore test. Never into the live board."""
+    if os.path.exists(target) and os.listdir(target):
+        raise KanvasError(f"{target} is not empty: restore into an empty folder, then copy the board where it belongs "
+                          "with Factory stopped")
+    os.makedirs(target, exist_ok=True)
+    return verify_backup(archive, target)
+
+
+BACKUP_STALE_HOURS = 26
+HEALTH_SPEND_SECONDS = 60
+_HEALTH_SPEND = {}
+
+
+def _spent_cached(config):
+    """Today's spend, read again at most once a minute (it reads every log written today)."""
+    key, now = config["runs"], time.monotonic()
+    if key not in _HEALTH_SPEND or now - _HEALTH_SPEND[key][0] > HEALTH_SPEND_SECONDS:
+        _HEALTH_SPEND[key] = (now, spent_today(config))
+    return _HEALTH_SPEND[key][1]
+
+
+def board_health(path):
+    """How one board stands, for `kanvas health`, /healthz and the owner's alerts: `problems` mean something is broken
+    (Factory answers 503), `warnings` that something waits for the owner."""
+    info = {"board": board_name(path), "ok": True, "problems": [], "warnings": []}
+    try:
+        board = load_board(path)
+        config = automation_config(board, path)
+    except (KanvasError, OSError, ValueError) as e:
+        info.update(ok=False, problems=[f"the board cannot be read: {e}"])
+        return info
+    errors = structural_errors(board)
+    if errors:
+        info["problems"].append("the board has errors: " + "; ".join(errors[:3]))
+    info["tasks"] = len(board["tasks"])
+    info["running"] = [t["id"] for t in board["tasks"]
+                       if ((t.get("work") or {}).get("automation") or {}).get("status") in ("queued", "running")]
+    if config:
+        spent, cap = _spent_cached(config), config.get("daily_budget_usd")
+        info["spent_today_usd"] = round(spent, 2)
+        info["daily_budget_usd"] = cap
+        if cap and spent >= cap:
+            info["warnings"].append(f"the daily budget is spent (${spent:.2f} of ${cap:.2f}): no new run starts until tomorrow")
+        why = sandbox_problem(config["sandbox"])
+        if why:
+            info["problems"].append(f"automation.sandbox is on but {why}")
+        if config["backup"]:
+            last = backup_status(config)
+            info["backup"] = {k: (last.get("last") or {}).get(k) for k in ("at", "archive", "ok")}
+            ok = last.get("last_ok") or {}
+            when = _local_time(ok.get("at")) if ok.get("at") else None
+            if (last.get("last") or {}).get("ok") is False:
+                info["problems"].append("the last backup failed: " + "; ".join((last["last"].get("problems") or [])[:2]))
+            elif when is None:
+                info["warnings"].append("no backup has been made yet")
+            elif (datetime.now().astimezone() - when).total_seconds() > BACKUP_STALE_HOURS * 3600:
+                info["problems"].append(f"the last good backup is from {ok['at']}, more than {BACKUP_STALE_HOURS} hours ago")
+    info["ok"] = not info["problems"]
+    return info
 
 
 def jobs_state_path(config):
@@ -1278,6 +1554,44 @@ def _positive_int(value, default, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise KanvasError(f"{name} must be a whole number of at least 1")
     return value
+
+
+def _positive_number(value, default, name):
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise KanvasError(f"{name} must be a number greater than 0")
+    return value
+
+
+def spent_today(config):
+    """USD spent today by the runs that left a log in the runs folder. A log counts on the day it was last written,
+    and a task that ran again today replaced its earlier log, so this is a floor of what was spent, not an invoice."""
+    folder = config["runs"]
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    total = 0.0
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        path = os.path.join(folder, name)
+        if not name.endswith(".jsonl"):
+            continue
+        try:
+            if os.path.getmtime(path) < midnight:
+                continue
+            cost = 0.0
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"type":"result"' not in line.replace(" ", ""):
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "result":
+                        cost = float(event.get("total_cost_usd") or 0)
+            total += cost
+        except (OSError, ValueError, TypeError):
+            continue
+    return total
 
 
 def _tool_list(value, default):
@@ -1909,6 +2223,12 @@ def claude_command(config, worktrees, role=None):
         tools = list(dict.fromkeys(t.split("(")[0] for t in allowed if not t.startswith("mcp__")))
         if tools:
             command += ["--tools", ",".join(tools)]
+    sandbox = config.get("sandbox")
+    if sandbox and any(t.split("(")[0] == "Bash" for t in allowed):
+        why = sandbox_problem(sandbox)
+        if why:
+            raise KanvasError(f"automation.sandbox is on, but {why}")
+        command += ["--settings", json.dumps(sandbox_claude_settings(sandbox), separators=(",", ":"))]
     if allowed:
         command += ["--allowedTools", *allowed]
     if disallowed:
@@ -4291,6 +4611,7 @@ class TelegramBridge:
         self.stopping = False
         self.stopped = None
         self.waiting = None
+        self.alerts = None
 
     def notify_stopped(self):
         """Tells the owner, once, when the run of a task stops and waits for them. What was already stopped when the
@@ -4355,6 +4676,23 @@ class TelegramBridge:
                 for user in sorted(self.users):
                     self.reply(user, mask_secrets(now[key]))
         self.waiting = set(now)
+
+    def notify_health(self):
+        """Tells the owner, once each, of what the board's health check finds: a failed or stale backup, a sandbox that
+        cannot run, a spent daily budget. What was already wrong when the bridge started is not announced."""
+        try:
+            health = board_health(self.path)
+        except Exception:
+            return
+        day = datetime.now().strftime("%Y-%m-%d")
+        now = {("problem", text): f"⚠️ Factory tiene un problema\n{text}\n\nMíralo en el VPS: `kanvas health`."
+               for text in health["problems"]}
+        now.update({("warning", day, text): f"💸 Factory: {text}" for text in health["warnings"] if "budget" in text})
+        if self.alerts is not None:
+            for key in sorted(set(now) - self.alerts):
+                for user in sorted(self.users):
+                    self.reply(user, mask_secrets(now[key]))
+        self.alerts = set(now)
 
     def try_pair(self, message):
         """The owner sends the code Factory showed on the board: from then on this Telegram account is heard."""
@@ -4504,6 +4842,7 @@ class TelegramBridge:
         while not self.stopping:
             self.notify_stopped()
             self.notify_waiting()
+            self.notify_health()
             try:
                 updates = self.api("getUpdates", {"offset": self.offset, "timeout": 0 if once else 25,
                                                   "allowed_updates": ["message", "callback_query"]}, timeout=35)
@@ -4748,6 +5087,66 @@ def cmd_jobs(args):
         if last:
             print(f"  last: {last.get('at')} · {last.get('summary')} · ${float(last.get('cost') or 0):.2f}"
                   + (f" · proposed {', '.join(last.get('proposed') or [])}" if last.get("proposed") else ""))
+
+
+def cmd_health(args):
+    """The health of the board, as /healthz sees it; exit code 1 when something is broken."""
+    path = board_path(args)
+    info = board_health(path)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(f"{info['board']}: {'ok' if info['ok'] else 'PROBLEMS'}")
+        for key in ("tasks", "running", "spent_today_usd", "daily_budget_usd", "backup"):
+            if key in info:
+                print(f"  {key}: {info[key]}")
+        for text in info["problems"]:
+            print(f"  problem: {text}")
+        for text in info["warnings"]:
+            print(f"  warning: {text}")
+    if not info["ok"]:
+        raise SystemExit(1)
+
+
+def cmd_backup(args):
+    """Backups of the board: make one now (with its restore test), list them, verify one, or restore one elsewhere."""
+    path = board_path(args)
+    board = load_board(path)
+    config = automation_config(board, path)
+    if config is None or not config["backup"]:
+        raise KanvasError("Backups are off: set automation.backup to true or to an object")
+    if args.action == "now":
+        record = make_backup(path, config)
+        print(f"{record['archive']}: {'restore test passed' if record.get('ok') else 'FAILED'}"
+              + (f", {record.get('tasks')} tasks, {record.get('size', 0):,} bytes" if record.get("ok") else ""))
+        for text in record.get("problems") or []:
+            print(f"  {text}")
+        if not record.get("ok"):
+            raise SystemExit(1)
+        return
+    if args.action == "list":
+        status = backup_status(config)
+        for archive in backup_archives(config["backup"]):
+            print(f"{os.path.basename(archive)}  {os.path.getsize(archive):,} bytes")
+        if status.get("last"):
+            last = status["last"]
+            print(f"last: {last.get('at')} {last.get('archive')} {'ok' if last.get('ok') else 'FAILED'}")
+        return
+    if not args.archive:
+        raise KanvasError(f"Say which archive: `backup {args.action} ARCHIVE`")
+    archive = args.archive if os.path.isfile(args.archive) else os.path.join(config["backup"]["folder"], args.archive)
+    if args.action == "verify":
+        check = verify_backup(archive)
+    else:
+        if not args.to:
+            raise KanvasError("Say where to restore it: `backup restore ARCHIVE --to EMPTY_FOLDER`")
+        check = restore_backup(archive, args.to)
+    print(f"{os.path.basename(archive)}: {'ok' if check['ok'] else 'FAILED'}, {check['tasks']} tasks, {check['files']} files"
+          + (f", restored into {args.to}" if args.action == "restore" and check["ok"] else ""))
+    for text in check["problems"]:
+        print(f"  {text}")
+    if not check["ok"]:
+        raise SystemExit(1)
 
 
 def cmd_note(args):
@@ -5705,6 +6104,23 @@ class AutomationDispatcher:
     def stop(self):
         self.stop_event.set()
 
+    def _at_capacity(self, config):
+        """Whether a new implementer run must wait: `automation.max_parallel` runs are already going, or the runs of
+        today spent `automation.daily_budget_usd`. The task stays as it is and is picked up again once there is room."""
+        limit = config.get("max_parallel")
+        if limit:
+            with self.lock:
+                # A backup runs no agent, so it takes no place.
+                if len([t for t in self.active if t[0] != "backup"]) >= limit:
+                    return True
+        return self._budget_spent(config)
+
+    def _budget_spent(self, config):
+        """Whether today's runs spent `automation.daily_budget_usd`."""
+        cap = config.get("daily_budget_usd")
+        # Reading every log each second would be wasteful: the total is read again at most once a minute.
+        return bool(cap) and _spent_cached(config) >= cap
+
     def _loop(self):
         while not self.stop_event.wait(1):
             with self.server.boards_lock:
@@ -5728,6 +6144,7 @@ class AutomationDispatcher:
             board = load_board(path)
         self._settle_orphan_stops(path, board)
         self._start_due_jobs(path, config)
+        self._start_due_backup(path, config)
         cover, tasks = yolo_cover(board), task_map(board)
         for task in list(board["tasks"]):
             work = task.get("work") if isinstance(task.get("work"), dict) else {}
@@ -5764,6 +6181,11 @@ class AutomationDispatcher:
                 if design.get("status") != DESIGN_APPROVED:
                     continue
             token = (os.path.normcase(os.path.abspath(path)), task["id"].upper())
+            with self.lock:
+                if token in self.active:
+                    continue
+            if self._at_capacity(config):
+                continue
             with self.lock:
                 if token in self.active:
                     continue
@@ -5820,9 +6242,34 @@ class AutomationDispatcher:
 
             threading.Thread(target=execute, name=f"kanvas-{task['id']}", daemon=True).start()
 
+    def _start_due_backup(self, path, config):
+        """Makes the daily backup of the board, with its restore test, once its time has passed."""
+        backup = config["backup"]
+        if not backup:
+            return
+        token = ("backup", os.path.normcase(os.path.abspath(path)))
+        with self.lock:
+            if token in self.active:
+                return
+        if not job_due({"enabled": True, "at": backup["at"], "every_hours": None}, (backup_status(config).get("last") or {}).get("at")):
+            return
+        with self.lock:
+            self.active.add(token)
+
+        def execute():
+            try:
+                make_backup(path, config)
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self.active.discard(token)
+
+        threading.Thread(target=execute, name="kanvas-backup", daemon=True).start()
+
     def _start_due_jobs(self, path, config):
         """Starts every scheduled job that is due, one run at a time per job, in its own thread."""
-        if not config["jobs"]:
+        if not config["jobs"] or self._budget_spent(config):
             return
         state = jobs_state(config)
         for job in config["jobs"]:
@@ -7042,6 +7489,8 @@ class BoardHandler(BaseHTTPRequestHandler):
             if boards:
                 body += "<p><small>Run <code>kanvas serve</code> in a project to open its board here.</small></p>"
             return self._send(200, page("Factory", body), "text/html; charset=utf-8")
+        if parts in (["healthz"], ["api", "health"]):
+            return self._health()
         if parts == ["api", "boards"]:
             info = {"kanvas": VERSION, "boards": self._board_list()}
             return self._send(200, json.dumps(info, ensure_ascii=False).encode("utf-8"))
@@ -7143,6 +7592,27 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(404, "Not found")
             return self._send(200, json.dumps(job, ensure_ascii=False).encode("utf-8"))
         return self._error(404, "Not found")
+
+    def _health(self):
+        """Factory's health: every open board (see board_health) and whether the dispatcher and the Telegram bot are
+        alive. 200 when nothing is broken, 503 otherwise, so a container health check or a monitor can act on it."""
+        with self.server.boards_lock:
+            paths = list(self.server.boards.values())
+        boards = [board_health(p) for p in paths]
+        dispatcher = getattr(self.server, "dispatcher", None)
+        problems = [f"{b['board']}: {x}" for b in boards for x in b["problems"]]
+        if dispatcher is not None and not dispatcher.thread.is_alive():
+            problems.append("the automation dispatcher has stopped")
+        main = getattr(self.server, "main", self.server)
+        if telegram_config().get("token") and getattr(main, "opens_boards", False) and not getattr(main, "telegram", None):
+            problems.append("the Telegram bot is connected but not running")
+        if not self._from_this_computer():
+            # Paths stay with this computer; the rest says nothing a viewer of the board cannot see.
+            for b in boards:
+                b.pop("backup", None)
+        info = {"ok": not problems, "kanvas": VERSION, "problems": problems, "boards": boards}
+        return self._send(200 if info["ok"] else 503, json.dumps(info, ensure_ascii=False).encode("utf-8"),
+                          headers={"Cache-Control": "no-store"})
 
     def _evidence(self, board, task_id, parts):
         """One screenshot or video of a task. Videos need byte ranges so that the browser can skip through them."""
@@ -7926,6 +8396,12 @@ def build_parser():
     p = add("jobs", cmd_jobs, "the scheduled read-only jobs and their last run; `jobs run NAME` runs one now")
     p.add_argument("action", nargs="?", choices=("list", "run"), default="list")
     p.add_argument("name", nargs="?")
+    p = add("health", cmd_health, "the health of the board: backups, daily budget, sandbox; exit code 1 on a problem")
+    p.add_argument("--json", action="store_true", help="print it as JSON")
+    p = add("backup", cmd_backup, "make a backup now with its restore test, list them, verify one, or restore one elsewhere")
+    p.add_argument("action", nargs="?", choices=("now", "list", "verify", "restore"), default="now")
+    p.add_argument("archive", nargs="?")
+    p.add_argument("--to", help="an empty folder to restore into (never the live board)")
     p = add("usage", cmd_usage, "turns, cost and tokens of every automated run, per task, agent role and model")
     p.add_argument("--json", action="store_true", help="print the rows as JSON")
     p = add("note", cmd_note, "append a note to a task (keeps the description intact)")
