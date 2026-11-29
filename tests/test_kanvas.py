@@ -3642,7 +3642,7 @@ class AutomationTests(TempBoard):
         board["automation"]["repositories"].append({"id": "brain", "name": "Brain", "path": brain, "base": "HEAD"})
         board["automation"]["brain"] = False
         board["automation"]["agents"] = {name: {"engine": "ollama", "model": "qwen3:4b", "ollama_url": url}
-                                         for name in ("gate", "summary")}
+                                         for name in ("gate", "explainer")}
         board["automation"].update(automation)
         return board
 
@@ -3684,7 +3684,7 @@ class AutomationTests(TempBoard):
     def test_a_model_that_cannot_think_is_asked_again_without_it(self):
         url, got, _ = self.fake_ollama([(400, "\"qwen2.5-coder:7b\" does not support thinking"), self.ollama_answer("fine")])
         config = kanvas.automation_config(self.ollama_board(url), self.path)
-        text, _, _ = kanvas.ask_model(config, "summary", "Explain", os.path.join(config["runs"], "x-r1-summary.jsonl"))
+        text, _, _ = kanvas.ask_model(config, "explainer", "Explain", os.path.join(config["runs"], "x-r1-summary.jsonl"))
         self.assertEqual(text, "fine")
         self.assertEqual(["think" in g for g in got], [True, False])
 
@@ -3699,7 +3699,7 @@ class AutomationTests(TempBoard):
     def test_local_inferences_run_one_at_a_time(self):
         url, _, peak = self.fake_ollama([self.ollama_answer("ok")], delay=0.3)
         config = kanvas.automation_config(self.ollama_board(url), self.path)
-        threads = [threading.Thread(target=kanvas.ask_model, args=(config, "summary", "x", os.path.join(config["runs"], f"t{i}.jsonl")))
+        threads = [threading.Thread(target=kanvas.ask_model, args=(config, "explainer", "x", os.path.join(config["runs"], f"t{i}.jsonl")))
                    for i in range(3)]
         for thread in threads:
             thread.start()

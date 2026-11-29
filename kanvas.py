@@ -1658,10 +1658,10 @@ DEFAULT_AGENTS = {
                 "max_budget_usd": 0.5, "allowed_tools": ["Read", "Edit", "Write", "Glob", "Grep"]},
     # Single-shot roles: Factory gives them the whole context and they answer, with no tools. They suit a local model
     # (`"engine": "ollama"`) once `kanvas bench` shows it does as well as haiku. `gate` decides whether an accepted task
-    # needs a documentation update (`automation.brain_gate`); `summary` explains in a few lines why a run stopped
+    # needs a documentation update (`automation.brain_gate`); `explainer` says in a few lines why a run stopped
     # (`automation.explain_failures`).
     "gate": {"model": "haiku", "effort": "low", "max_turns": 2, "timeout_minutes": 5, "max_budget_usd": 0.1, "allowed_tools": []},
-    "summary": {"model": "haiku", "effort": "low", "max_turns": 2, "timeout_minutes": 5, "max_budget_usd": 0.1, "allowed_tools": []},
+    "explainer": {"model": "haiku", "effort": "low", "max_turns": 2, "timeout_minutes": 5, "max_budget_usd": 0.1, "allowed_tools": []},
     # Runs the scheduled jobs (`automation.jobs`): it reads the project and answers what to propose or note, nothing else.
     "scout": {"model": "haiku", "effort": "low", "max_turns": 15, "timeout_minutes": 10, "max_budget_usd": 0.3,
               "allowed_tools": ["Read", "Glob", "Grep"]},
@@ -1856,14 +1856,14 @@ EXPLAIN_EVENTS = 40
 
 
 def explain_failure(config, task_id, round_no, summary, log):
-    """A few lines, from the `summary` role, on why a run stopped and what would unblock it, from its summary and the
+    """A few lines, from the `explainer` role, on why a run stopped and what would unblock it, from its summary and the
     end of its log. "" when the role cannot answer: the run's own summary stays as it is."""
     events = "\n".join(f"{e['kind']}: {e['text']}" for e in log_events(log, EXPLAIN_EVENTS)) if log else ""
     prompt = (f"A Factory agent run stopped without finishing. In at most three short lines, in the language of the "
               f"report, say what went wrong and what the owner can do. No preamble, no markdown headings.\n\n"
               f"Report:\n{_clip(mask_secrets(summary), 3000)}\n\nEnd of the run's log:\n{_clip(events, 6000) or '(none)'}")
     try:
-        text, _, _ = ask_model(config, "summary", prompt, run_log_path(config, task_id, round_no, "summary"))
+        text, _, _ = ask_model(config, "explainer", prompt, run_log_path(config, task_id, round_no, "explain"))
     except KanvasError:
         return ""
     return _clip(mask_secrets(text), 600)
@@ -2198,7 +2198,7 @@ def refresh_brain(config):
 # Every run keeps its own log: `<task>-r<round>[-<attempt>][-ci<n>][-<kind>].jsonl`. A scheduled job's is
 # `_job-<name>-<stamp>.jsonl`. Old boards have `<task>.jsonl`, which still reads as the task's.
 LOG_NAME = re.compile(r"^(?P<slug>.+?)(?:-r(?P<round>\d+)(?:-(?P<attempt>\d+))?)?(?:-ci(?P<ci>\d+))?"
-                      r"(?:-(?P<kind>review-strong|review|design|po|gate|summary))?$")
+                      r"(?:-(?P<kind>review-strong|review|design|po|gate|explain))?$")
 JOB_LOG = re.compile(r"^_job-(?P<name>[a-z0-9][a-z0-9_-]*)-\d{8}-\d{6}$")
 
 
@@ -2432,7 +2432,7 @@ def claude_command(config, worktrees, role=None):
     role = role or {}
     if role.get("engine") == "ollama":
         raise KanvasError(f"A role on Ollama ({role.get('model')}) has no tools, so it cannot run as an agent: use it "
-                          "only for the single-shot roles (gate, summary) and for scheduled jobs")
+                          "only for the single-shot roles (gate, explainer) and for scheduled jobs")
 
     def pick(key):
         return role[key] if role.get(key) is not None else config.get(key)
@@ -5198,7 +5198,7 @@ def usage_runs(board, config):
         job = JOB_LOG.match(stem)
         parts = LOG_NAME.match(stem)
         roles = {"review-strong": "reviewer-strong", "review": "reviewer", "design": "designer", "po": "po",
-                 "gate": "gate", "summary": "summary"}
+                 "gate": "gate", "explain": "explainer"}
         reviewer = "scout" if job else roles.get(parts.group("kind") or "")
         if not job and stem not in tasks:
             stem = parts.group("slug")
