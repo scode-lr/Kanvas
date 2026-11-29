@@ -3768,6 +3768,83 @@ class AutomationTests(TempBoard):
         board["automation"]["max_rounds"] = 5
         self.assertEqual(kanvas.automation_config(board, self.path)["max_rounds"], 5)
 
+    def test_the_limits_must_be_positive_and_are_off_by_default(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        config = kanvas.automation_config(board, self.path)
+        self.assertIsNone(config["max_parallel"])
+        self.assertIsNone(config["daily_budget_usd"])
+        for bad in (0, -1, "2", 1.5, True):
+            board["automation"]["max_parallel"] = bad
+            with self.assertRaises(kanvas.KanvasError):
+                kanvas.automation_config(board, self.path)
+        board["automation"]["max_parallel"] = 2
+        for bad in (0, -5, "10", True):
+            board["automation"]["daily_budget_usd"] = bad
+            with self.assertRaises(kanvas.KanvasError):
+                kanvas.automation_config(board, self.path)
+        board["automation"]["daily_budget_usd"] = 7.5
+        config = kanvas.automation_config(board, self.path)
+        self.assertEqual((config["max_parallel"], config["daily_budget_usd"]), (2, 7.5))
+
+    def scan_with(self, board_data, active=()):
+        """One dispatcher pass with some runs already going; returns the runs it launched."""
+        write_board(self.path, board_data)
+        launched, done = [], threading.Event()
+        dispatcher = object.__new__(kanvas.AutomationDispatcher)
+        dispatcher.lock, dispatcher.active = threading.Lock(), set(active)
+
+        def fake(path, task_id, *a, **k):
+            launched.append(task_id)
+            done.set()
+
+        with mock.patch.object(kanvas, "run_automation", side_effect=fake):
+            dispatcher.scan(self.path)
+            done.wait(1)
+        return launched
+
+    def test_max_parallel_makes_a_run_wait_until_there_is_room(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        busy = {("elsewhere", "X-1")}
+        board = self.automated_board(repo)
+        board["automation"]["max_parallel"] = 1
+        self.assertEqual(self.scan_with(board, active=busy), [])
+        self.assertEqual(self.get("DV-02")["state"], "doing")
+        self.assertNotIn("status", ((self.get("DV-02").get("work") or {}).get("automation") or {}))
+        self.assertEqual(self.scan_with(board), ["DV-02"])
+        board = self.automated_board(repo)
+        board["automation"]["max_parallel"] = 2
+        self.assertEqual(self.scan_with(board, active=busy), ["DV-02"])
+
+    def test_the_daily_budget_stops_new_runs_once_today_s_logs_reach_it(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        config = kanvas.automation_config(board, self.path)
+        os.makedirs(config["runs"], exist_ok=True)
+
+        def log(name, cost, age_days=0):
+            path = os.path.join(config["runs"], name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "assistant"}) + "\n")
+                f.write(json.dumps({"type": "result", "total_cost_usd": cost}) + "\n")
+            if age_days:
+                old = time.time() - age_days * 86400
+                os.utime(path, (old, old))
+
+        log("a-01.jsonl", 1.25)
+        log("a-02.jsonl", 0.75)
+        log("a-03.jsonl", 40.0, age_days=3)   # another day: does not count
+        with open(os.path.join(config["runs"], "broken.jsonl"), "w", encoding="utf-8") as f:
+            f.write("not json\n")
+        self.assertAlmostEqual(kanvas.spent_today(config), 2.0)
+        board["automation"]["daily_budget_usd"] = 2.0
+        self.assertEqual(self.scan_with(board), [])
+        board["automation"]["daily_budget_usd"] = 2.5
+        self.assertEqual(self.scan_with(board), ["DV-02"])
+
     def test_feedback_is_the_notes_since_the_last_round_without_the_runner_s_own(self):
         repo = os.path.join(self.dir, "front")
         os.makedirs(repo)

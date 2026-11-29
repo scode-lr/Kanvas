@@ -811,6 +811,8 @@ def automation_config(board, path):
         "design": design_settings(config.get("design")),
         "ci": ci_settings(config.get("ci")),
         "max_rounds": _positive_int(config.get("max_rounds"), 3, "automation.max_rounds"),
+        "max_parallel": _positive_int(config.get("max_parallel"), None, "automation.max_parallel"),
+        "daily_budget_usd": _positive_number(config.get("daily_budget_usd"), None, "automation.daily_budget_usd"),
         "timeout_minutes": _positive_int(config.get("timeout_minutes"), None, "automation.timeout_minutes"),
         "idle_minutes": _positive_int(config.get("idle_minutes"), None, "automation.idle_minutes"),
         "max_turns": config.get("max_turns"),
@@ -1278,6 +1280,44 @@ def _positive_int(value, default, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise KanvasError(f"{name} must be a whole number of at least 1")
     return value
+
+
+def _positive_number(value, default, name):
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise KanvasError(f"{name} must be a number greater than 0")
+    return value
+
+
+def spent_today(config):
+    """USD spent today by the runs that left a log in the runs folder. A log counts on the day it was last written,
+    and a task that ran again today replaced its earlier log, so this is a floor of what was spent, not an invoice."""
+    folder = config["runs"]
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    total = 0.0
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        path = os.path.join(folder, name)
+        if not name.endswith(".jsonl"):
+            continue
+        try:
+            if os.path.getmtime(path) < midnight:
+                continue
+            cost = 0.0
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"type":"result"' not in line.replace(" ", ""):
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "result":
+                        cost = float(event.get("total_cost_usd") or 0)
+            total += cost
+        except (OSError, ValueError, TypeError):
+            continue
+    return total
 
 
 def _tool_list(value, default):
@@ -5705,6 +5745,26 @@ class AutomationDispatcher:
     def stop(self):
         self.stop_event.set()
 
+    def _at_capacity(self, config):
+        """Whether a new implementer run must wait: `automation.max_parallel` runs are already going, or the runs of
+        today spent `automation.daily_budget_usd`. The task stays as it is and is picked up again once there is room."""
+        limit = config.get("max_parallel")
+        if limit:
+            with self.lock:
+                if len(self.active) >= limit:
+                    return True
+        cap = config.get("daily_budget_usd")
+        if cap:
+            # Reading every log each second would be wasteful, so the total is kept for a minute.
+            cache = self.__dict__.setdefault("spend_cache", {})
+            now = time.monotonic()
+            key = config["runs"]
+            if key not in cache or now - cache[key][0] > 60:
+                cache[key] = (now, spent_today(config))
+            if cache[key][1] >= cap:
+                return True
+        return False
+
     def _loop(self):
         while not self.stop_event.wait(1):
             with self.server.boards_lock:
@@ -5764,6 +5824,11 @@ class AutomationDispatcher:
                 if design.get("status") != DESIGN_APPROVED:
                     continue
             token = (os.path.normcase(os.path.abspath(path)), task["id"].upper())
+            with self.lock:
+                if token in self.active:
+                    continue
+            if self._at_capacity(config):
+                continue
             with self.lock:
                 if token in self.active:
                     continue
