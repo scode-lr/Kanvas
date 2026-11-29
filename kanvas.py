@@ -1673,6 +1673,8 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 # One local inference at a time: on a CPU two at once are each slower than both in a row, and they share the memory.
 OLLAMA_LOCK = threading.Semaphore(1)
 _THINKING = re.compile(r"<think>.*?</think>", re.S)
+# A single-shot answer is short; the cap bounds a model that rambles (or reasons aloud) on a slow CPU.
+OLLAMA_MAX_TOKENS = 768
 
 
 def ollama_url(role):
@@ -1683,7 +1685,8 @@ def ollama_chat(role, prompt, schema=None, timeout=300):
     """One answer of an Ollama model (POST /api/chat, not streamed). `schema` asks for JSON: a JSON schema or "json".
     Thinking is turned off, since on a CPU it costs minutes; a model that cannot think is asked again without it."""
     body = {"model": role["model"], "messages": [{"role": "user", "content": prompt}], "stream": False,
-            "options": {"temperature": 0, **(role.get("options") or {})}, "keep_alive": role.get("keep_alive") or "15m"}
+            "options": {"temperature": 0, "num_predict": OLLAMA_MAX_TOKENS, **(role.get("options") or {})},
+            "keep_alive": role.get("keep_alive") or "15m"}
     if schema is not None:
         body["format"] = schema
     think = role.get("think", False)

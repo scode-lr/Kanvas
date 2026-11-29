@@ -3673,6 +3673,7 @@ class AutomationTests(TempBoard):
         self.assertNotIn("think>", text)
         sent = got[0]
         self.assertEqual((sent["model"], sent["stream"], sent["think"], sent["options"]["temperature"]), ("qwen3:4b", False, False, 0))
+        self.assertEqual(sent["options"]["num_predict"], kanvas.OLLAMA_MAX_TOKENS)
         self.assertEqual(sent["format"], kanvas.GATE_SCHEMA)
         self.assertEqual(sent["messages"], [{"role": "user", "content": "Decide"}])
         result = kanvas.read_result(log)
