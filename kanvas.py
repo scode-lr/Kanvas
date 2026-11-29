@@ -1043,7 +1043,12 @@ def resume_run(task, why):
     return True
 
 
-def finish_automation(path, task_id, success, summary, pull_requests=None, resume="", knowledge=None):
+_KEEP = object()
+
+
+def finish_automation(path, task_id, success, summary, pull_requests=None, resume="", knowledge=_KEEP):
+    """Records how a run ended. `knowledge` is the Knowledge block of the round that just ran (None: it had none);
+    left out, as when a run is cut off or fails before it reports, the block of an earlier round stays."""
     def op(board):
         task = find_task(board, task_id)
         work = task.setdefault("work", {})
@@ -1055,7 +1060,7 @@ def finish_automation(path, task_id, success, summary, pull_requests=None, resum
             run["pull_requests"] = pull_requests
         if knowledge is None:
             run.pop("knowledge", None)
-        else:
+        elif knowledge is not _KEEP:
             run["knowledge"] = list(knowledge)
         add_note(task, ("Automation completed: " if success else "Automation failed: ") + summary, "kanvas-runner")
         if success and task.get("state") == "doing":
@@ -1481,15 +1486,17 @@ CURATOR_FOLDERS = ("modules/", "adr/", "ops/")
 CURATOR_LOG_PATTERNS = (
     (re.compile(r"\(Claude: \d+ turns?, \$"), "the cost line of a run"),
     (re.compile(r'total_cost_usd|"type":\s*"result"'), "a line of a run log"),
-    (re.compile(r"\.kanvas[/\\](runs|evidence|worktrees)"), "a path of Factory's runs, evidence or worktrees"),
-    (re.compile(r"^`*(E2E|Backend|Evidence): ", re.M), "the evidence block of a summary"),
-    (re.compile(r"Automation (completed|failed):|Agent review (approved|changes requested)"), "a note of the board"),
+    # A placeholder such as `.kanvas/evidence/<TASK-ID>/` or the `_brain` snapshot is documentation; a real task's is not.
+    (re.compile(r"\.kanvas[/\\](runs|evidence|worktrees)[/\\][A-Za-z][A-Za-z0-9]*-\d+", re.I),
+     "the path of one task's run, evidence or worktree"),
+    # The filled-in evidence block of a summary, not the template `E2E: passed|failed|not run`.
+    (re.compile(r"^[`>\s-]*E2E: (passed|failed|not run|not applicable)\b(?!\|)", re.M), "the evidence block of a summary"),
 )
 
 
 def curator_violations(worktree, base):
     """What a documentation run changed that the curator may not: files outside modules/, adr/, ops/ and README.md,
-    and added lines copied from runs (costs, logs, evidence paths, board notes). Returns a list of reasons."""
+    and added lines copied from runs (costs, log lines, one task's run or evidence paths, a filled-in evidence block). Returns a list of reasons."""
     try:
         names = [n for n in _git(worktree, "diff", "--name-only", f"{base}...HEAD").splitlines() if n.strip()]
         diff = _git(worktree, "diff", "--no-color", "-U0", f"{base}...HEAD")
@@ -2658,7 +2665,8 @@ def curator_plan(task, run, config):
             f"- Edit only modules/, adr/, ops/ and README.md. Factory refuses a run that touches anything else.\n"
             f"- Durable facts only: behaviour, rules, routes, fields, commands, roles, decisions. Never logs, run summaries, "
             f"costs or turns, test output, evidence or worktree paths, pull request links, the dates of a run, board notes "
-            f"or a story of the task (\"in this task we...\"). Factory refuses a run that adds them.\n"
+            f"or a story of the task (\"in this task we...\"). Factory refuses a run that adds run costs, log lines, the paths of one "
+            f"task's run, evidence or worktree, or a filled-in evidence block.\n"
             f"- No duplicates: before you write a fact, search the brain for its subject (Grep). When a document already "
             f"covers it, change that document; never add a second document or section on the same subject, and link to a "
             f"fact instead of repeating it.\n"

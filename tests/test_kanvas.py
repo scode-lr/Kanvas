@@ -3077,6 +3077,28 @@ class AutomationTests(TempBoard):
         self.assertIn("cost line", found)
         self.assertIn("evidence", found)
 
+    def test_the_curator_guard_lets_documentation_about_factory_through(self):
+        repo, base, change = self.curated_repo()
+        change("ops/factory.md", "The snapshot is `.kanvas/worktrees/_brain`; evidence goes to `.kanvas/evidence/<TASK-ID>/`.\n"
+                                 "End with `E2E: passed|failed|not run (reason) - <spec> - <n> tests`.\n"
+                                 "Backend: .NET 10 and PostgreSQL.\nAutomation completed: is how a runner note starts.\n")
+        self.assertEqual(kanvas.curator_violations(repo, base), [])
+        change("modules/news.md", "E2E: passed - e2e/an-04.spec.ts - 3 tests\nSee .kanvas/runs/an-04.jsonl\n")
+        found = " | ".join(kanvas.curator_violations(repo, base))
+        self.assertIn("evidence block", found)
+        self.assertIn("one task's run", found)
+
+    def test_a_run_cut_off_keeps_the_knowledge_of_the_earlier_round(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        kanvas.find_task(board, "DV-02")["work"]["automation"] = {"status": "running", "knowledge": ["modules/a.md: b"]}
+        write_board(self.path, board)
+        kanvas.finish_automation(self.path, "DV-02", False, "Stopped by you")
+        self.assertEqual(self.get("DV-02")["work"]["automation"]["knowledge"], ["modules/a.md: b"])
+        kanvas.finish_automation(self.path, "DV-02", True, "Done", knowledge=None)
+        self.assertNotIn("knowledge", self.get("DV-02")["work"]["automation"])
+
     def test_a_documentation_run_that_breaks_the_rules_is_not_published(self):
         repo = os.path.join(self.dir, "front")
         os.makedirs(repo)
