@@ -3734,7 +3734,10 @@ class AutomationTests(TempBoard):
         self.assertIn("Brain gate (ollama qwen3:4b): needs no documentation update", self.get("DV-02")["notes"][-1]["text"])
         self.assertIsNone(kanvas.curate_task(self.path, "DV-02"))
         self.assertEqual(self.get("DV-02")["curated"], "none")
-        self.assertIsNone(kanvas.gate_task(self.path, "DV-02") and None)
+        # Asked again, the gate changes nothing: its first answer stands.
+        before = self.get("DV-02")
+        kanvas.gate_task(self.path, "DV-02")
+        self.assertEqual(self.get("DV-02"), before)
 
     def test_the_brain_gate_hands_its_facts_to_the_curator(self):
         url, _, _ = self.fake_ollama([self.ollama_answer(json.dumps({"update": True, "reason": "New filter",
