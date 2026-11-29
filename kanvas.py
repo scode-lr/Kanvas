@@ -806,6 +806,7 @@ def automation_config(board, path):
         "assist": assist_settings(config.get("assist")),
         "review": review_settings(config.get("review")),
         "curator": curator_settings(config.get("curator")),
+        "brain": brain_settings(config.get("brain")),
         "design": design_settings(config.get("design")),
         "ci": ci_settings(config.get("ci")),
         "max_rounds": _positive_int(config.get("max_rounds"), 3, "automation.max_rounds"),
@@ -873,16 +874,26 @@ def _git(path, *args, env=None):
     return proc.stdout.strip()
 
 
+def _github_options(token):
+    """git options that make a call use only Factory's own token, over HTTPS through the GitHub CLI's credential helper."""
+    if not token:
+        return []
+    return ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            "-c", "url.https://github.com/.insteadOf=git@github.com:",
+            "-c", "url.https://github.com/.insteadOf=ssh://git@github.com/"]
+
+
 def push_branch(folder, branch):
     """Pushes a task branch with Factory's own credentials. With a token of its own the push goes over HTTPS, through
     the GitHub CLI's credential helper, and uses only that token."""
     env, token = publisher_environment()
-    options = []
-    if token:
-        options = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-                   "-c", "url.https://github.com/.insteadOf=git@github.com:",
-                   "-c", "url.https://github.com/.insteadOf=ssh://git@github.com/"]
-    _git(folder, *options, "push", "--set-upstream", "origin", branch, env=env)
+    _git(folder, *_github_options(token), "push", "--set-upstream", "origin", branch, env=env)
+
+
+def fetch_repository(folder, remote="origin"):
+    """Fetches a repository with Factory's own credentials, the same way it pushes."""
+    env, token = publisher_environment()
+    _git(folder, *_github_options(token), "fetch", "--quiet", "--prune", remote, env=env)
 
 
 def automation_slug(text):
@@ -907,7 +918,28 @@ def automation_branch(task, config):
     return branch
 
 
-def automation_prompt(board, task, config, worktrees, round_no=1, feedback=""):
+def brain_prompt(brain, knowledge=True):
+    """What the implementer is told about the documentation: where the current copy is, what to read before changing
+    anything, and the `Knowledge:` block that ends its summary and tells the curator what to document."""
+    if not brain:
+        return ""
+    current = f" (current: {brain['base']} at {brain['commit']})" if brain.get("commit") else ""
+    stale = f" It may not be current: {brain['error']}." if brain.get("error") else ""
+    text = (f"\nDocumentation (the brain){current}: {brain['path']}. It is a read-only copy: never edit it there; a task "
+            f"that changes the documentation has the brain among its worktrees above.{stale}\n"
+            f"Before you change anything, read {os.path.join(brain['path'], 'README.md')} and the documents of modules/ "
+            f"and adr/ that this task touches (the features, rules and decisions it changes or depends on). Follow the "
+            f"accepted ADRs; if the task or the plan contradicts one, say so in your summary instead of diverging silently.\n")
+    if knowledge:
+        text += ("End your summary with a Knowledge block for the documentation curator, covering the whole task, not "
+                 "only this round: one line per durable fact the documentation must learn or correct (behaviour, rules, "
+                 "routes, fields, commands, roles, a new decision), naming the module or ADR it belongs to. No logs, "
+                 "costs, test output or narrative. Write `Knowledge: none` when nothing documented changes.\n"
+                 "Knowledge:\n- modules/<name>.md: <fact>\n")
+    return text
+
+
+def automation_prompt(board, task, config, worktrees, round_no=1, feedback="", brain=None, knowledge=True):
     repos = "\n".join(f"- {x['id']} ({x['name']}): {x['worktree']} on {x['branch']}" for x in worktrees)
     definition = task.get("definition") or {}
     work = task.get("work") or {}
@@ -947,7 +979,7 @@ Non-goals:
 
 Technical plan:
 {work.get('plan') or '(not supplied)'}
-{design}{followup}
+{design}{followup}{brain_prompt(brain, knowledge)}
 Read the root AGENTS.md (or CLAUDE.md), then each repository's AGENTS.md or CLAUDE.md and the documentation it points to.
 Work only in the isolated worktrees listed above; never modify the original checkouts. The branches may already
 hold commits from an earlier attempt: continue from them instead of starting over. Implement the complete task
@@ -1011,7 +1043,7 @@ def resume_run(task, why):
     return True
 
 
-def finish_automation(path, task_id, success, summary, pull_requests=None, resume=""):
+def finish_automation(path, task_id, success, summary, pull_requests=None, resume="", knowledge=None):
     def op(board):
         task = find_task(board, task_id)
         work = task.setdefault("work", {})
@@ -1021,6 +1053,10 @@ def finish_automation(path, task_id, success, summary, pull_requests=None, resum
         run.update({"status": "completed" if success else "failed", "updated": now_iso(), "summary": summary})
         if pull_requests:
             run["pull_requests"] = pull_requests
+        if knowledge is None:
+            run.pop("knowledge", None)
+        else:
+            run["knowledge"] = list(knowledge)
         add_note(task, ("Automation completed: " if success else "Automation failed: ") + summary, "kanvas-runner")
         if success and task.get("state") == "doing":
             task["state"] = "review"
@@ -1336,6 +1372,138 @@ def curator_settings(value):
     if not isinstance(value, dict):
         raise KanvasError("automation.curator must be true, false or an object")
     return {"enabled": _flag(value.get("enabled"), True, "automation.curator.enabled")}
+
+
+def brain_settings(value):
+    """`automation.brain`: whether Factory brings the documentation up to date before every agent run. It fetches the
+    `brain` repository and moves a read-only snapshot of its base (for example origin/main) under the worktrees folder,
+    so agents read what was merged, not whatever branch the checkout happens to be on. Without a `brain` repository
+    it does nothing."""
+    if value is None:
+        return {"enabled": True}
+    if isinstance(value, bool):
+        return {"enabled": value}
+    if not isinstance(value, dict):
+        raise KanvasError("automation.brain must be true, false or an object")
+    return {"enabled": _flag(value.get("enabled"), True, "automation.brain.enabled")}
+
+
+# The snapshot of the documentation lives beside the task folders; task ids never start with an underscore.
+BRAIN_SNAPSHOT = "_brain"
+BRAIN_LOCK = threading.Lock()
+
+
+def brain_snapshot_path(config):
+    return os.path.join(config["worktrees"], BRAIN_SNAPSHOT)
+
+
+def brain_folder(config):
+    """Where agents read the documentation: the snapshot Factory keeps current, or the checkout until there is one."""
+    repo = config["repositories"].get(CURATOR_REPOSITORY)
+    if repo is None:
+        return None
+    snapshot = brain_snapshot_path(config)
+    if config.get("brain", {}).get("enabled", True) and os.path.isfile(os.path.join(snapshot, ".git")):
+        return snapshot
+    return repo["path"]
+
+
+def refresh_brain(config):
+    """Before a run: fetches the `brain` repository and moves the snapshot to its base. Returns {"path", "base",
+    "commit", "error"}, or None when the board has no brain or the refresh is off. It never stops a run: offline, the
+    agents read the last snapshot (or the checkout) and `error` says why it is not current."""
+    repo = config["repositories"].get(CURATOR_REPOSITORY)
+    if repo is None or not config.get("brain", {}).get("enabled", True):
+        return None
+    base = repo["base"]
+    remote = base.split("/", 1)[0] if "/" in base else ""
+    target = brain_snapshot_path(config)
+    problems = []
+    with BRAIN_LOCK:
+        if remote:
+            try:
+                fetch_repository(repo["path"], remote)
+            except KanvasError as e:
+                problems.append(f"could not fetch {remote}: {e}")
+        try:
+            if os.path.isfile(os.path.join(target, ".git")):
+                _git(target, "checkout", "--quiet", "--force", "--detach", base)
+            else:
+                if os.path.exists(target):
+                    shutil.rmtree(target)
+                _git(repo["path"], "worktree", "prune")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                _git(repo["path"], "worktree", "add", "--quiet", "--detach", target, base)
+            _git(target, "clean", "-fdq")
+            commit = _git(target, "rev-parse", "--short", "HEAD")
+        except (KanvasError, OSError) as e:
+            problems.append(f"could not update the snapshot: {e}")
+            fallback = target if os.path.isfile(os.path.join(target, ".git")) else repo["path"]
+            return {"path": fallback, "base": base, "commit": "", "error": "; ".join(problems)}
+    return {"path": target, "base": base, "commit": commit, "error": "; ".join(problems)}
+
+
+KNOWLEDGE_LINE = re.compile(r"^[\s>*_`#-]*knowledge[*_`]*\s*:[*_`]*\s*(.*?)[*_`\s]*$", re.I)
+KNOWLEDGE_NONE = ("none", "nothing", "n/a", "no", "ninguno", "ninguna", "nada")
+
+
+def _no_knowledge(text):
+    return text.strip().strip("`*_").strip().lower().rstrip(".") in KNOWLEDGE_NONE
+
+
+def knowledge_block(summary):
+    """The facts an implementer says the documentation must learn, from the `Knowledge:` block of its summary: a list of
+    lines, [] for `Knowledge: none`, or None when the summary has no block. The last block wins."""
+    lines = str(summary or "").splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        match = KNOWLEDGE_LINE.match(lines[i])
+        if not match:
+            continue
+        first = match.group(1).strip()
+        if first and _no_knowledge(first):
+            return []
+        items = [first.lstrip("-* ").strip()] if first else []
+        for line in lines[i + 1:]:
+            text = line.strip()
+            if text.startswith(("- ", "* ")):
+                items.append(text[2:].strip())
+            elif text or items:
+                break
+        items = [x for x in items if x]
+        if len(items) == 1 and _no_knowledge(items[0]):
+            return []
+        return items
+    return None
+
+
+# The curator keeps durable facts. Text that only a run produces must not end up in the documentation.
+CURATOR_FOLDERS = ("modules/", "adr/", "ops/")
+CURATOR_LOG_PATTERNS = (
+    (re.compile(r"\(Claude: \d+ turns?, \$"), "the cost line of a run"),
+    (re.compile(r'total_cost_usd|"type":\s*"result"'), "a line of a run log"),
+    (re.compile(r"\.kanvas[/\\](runs|evidence|worktrees)"), "a path of Factory's runs, evidence or worktrees"),
+    (re.compile(r"^`*(E2E|Backend|Evidence): ", re.M), "the evidence block of a summary"),
+    (re.compile(r"Automation (completed|failed):|Agent review (approved|changes requested)"), "a note of the board"),
+)
+
+
+def curator_violations(worktree, base):
+    """What a documentation run changed that the curator may not: files outside modules/, adr/, ops/ and README.md,
+    and added lines copied from runs (costs, logs, evidence paths, board notes). Returns a list of reasons."""
+    try:
+        names = [n for n in _git(worktree, "diff", "--name-only", f"{base}...HEAD").splitlines() if n.strip()]
+        diff = _git(worktree, "diff", "--no-color", "-U0", f"{base}...HEAD")
+    except KanvasError as e:
+        return [f"could not read the changes: {e}"]
+    found = []
+    outside = [n for n in names if n != "README.md" and not n.startswith(CURATOR_FOLDERS)]
+    if outside:
+        found.append("it changed files outside modules/, adr/, ops/ and README.md: " + ", ".join(outside[:10]))
+    added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    for pattern, what in CURATOR_LOG_PATTERNS:
+        if pattern.search(added):
+            found.append(f"it added {what}")
+    return found
 
 
 def design_settings(value):
@@ -1901,7 +2069,7 @@ What the implementer reported about its last round:
 {again}
 {sections}
 
-Judge the diff against the acceptance criteria, one by one, and against the rules of the project (the CLAUDE.md of the repository, only for what changed). Open other files only when the diff is not enough, and run no builds or tests. If the report says the e2e did not run because its environment is missing, that alone is not a reason to ask for changes. Ask for changes only for problems you can point at in the diff; do not invent findings. {undecided} Answer in the language the task is written in.
+Judge the diff against the acceptance criteria, one by one, and against the rules of the project (the CLAUDE.md of the repository, only for what changed). If the report ends with a Knowledge block, check it against the diff: it must name the durable facts the documentation needs, and say `none` only when nothing documented changes; a wrong block is a finding. Open other files only when the diff is not enough, and run no builds or tests. If the report says the e2e did not run because its environment is missing, that alone is not a reason to ask for changes. Ask for changes only for problems you can point at in the diff; do not invent findings. {undecided} Answer in the language the task is written in.
 
 End your reply with one fenced json block and nothing after it:
 ```json
@@ -2063,7 +2231,10 @@ def run_automation(path, task_id):
         if role is None:
             raise KanvasError(f"{task_id} asks for the agent role {role_name}, which the board does not define "
                               f"(it defines {', '.join(config['agents'])})")
+        # The documentation first, so that a brain worktree of this task also starts from what was merged last.
+        brain = refresh_brain(config)
         worktrees = prepare_automation_worktrees(task, config)
+        curating = CURATOR_REPOSITORY in task_repository_ids(task)
         previous = (task.get("work") or {}).get("automation") or {}
         round_no = int(previous.get("round") or 1)
         feedback = automation_feedback(task, previous, config["root"]) if round_no > 1 else ""
@@ -2071,7 +2242,7 @@ def run_automation(path, task_id):
         log = os.path.join(config["runs"], f"{automation_slug(task_id)}.jsonl")
         update_automation(path, task_id, "running", started=now_iso(), log=log, executor="claude", agent=role_name,
                           worktrees=[{k: x[k] for k in ("id", "path", "worktree", "branch", "commit")} for x in worktrees])
-        prompt = automation_prompt(board, task, config, worktrees, round_no, feedback)
+        prompt = automation_prompt(board, task, config, worktrees, round_no, feedback, brain=brain, knowledge=not curating)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         clear_stop(path, task_id)
         with open(log, "w", encoding="utf-8", newline="\n") as output:
@@ -2092,7 +2263,17 @@ def run_automation(path, task_id):
             summary = f"Claude exited with code {proc.returncode}. See {log}"
         if round_no > 1:
             summary = f"Round {round_no}. {summary}"
+        knowledge = None if curating else knowledge_block(summary)
+        if brain and brain.get("error"):
+            summary += f"\n\nBrain: the agent read a copy that may not be current ({brain['error']})."
         pulls = []
+        if ok and role_name == "curator":
+            refused = [f"{w['id']}: {why}" for w in worktrees if w["id"] == CURATOR_REPOSITORY
+                       for why in curator_violations(w["worktree"], w["base"])]
+            if refused:
+                ok = False
+                summary += ("\n\nFactory did not publish this documentation run: " + "; ".join(refused)
+                            + f". Fix it in the worktree, or `retry {task_id}`.")
         if ok:
             save_changes(config, task_id, worktrees)
             try:
@@ -2104,7 +2285,7 @@ def run_automation(path, task_id):
             if ok and config["ci"]["enabled"]:
                 ok, ci_text = ensure_checks(path, task, config, role, worktrees, pulls, summary, log)
                 summary += "\n\n" + ci_text
-        finish_automation(path, task_id, ok, summary, pulls)
+        finish_automation(path, task_id, ok, summary, pulls, knowledge=knowledge)
     except Exception as e:
         try:
             finish_automation(path, task_id, False, str(e))
@@ -2460,17 +2641,32 @@ def save_changes(config, task_id, worktrees):
 
 
 def curator_plan(task, run, config):
-    """The plan of the documentation task: what the accepted task did and where to find it."""
+    """The plan of the documentation task: what the accepted task taught, where to find its changes, and the rules that
+    keep the brain a set of durable facts: no duplicates and nothing copied from runs."""
     try:
         with open(changes_path(config, task["id"]), encoding="utf-8") as f:
             changes = f.read().strip()
     except OSError:
         changes = ""
+    knowledge = run.get("knowledge")
+    learned = ("\n".join(f"- {x}" for x in knowledge) if knowledge else
+               "(the implementer gave no Knowledge block: take the durable facts from its report and the changes)")
     return (f"Update the documentation of the `brain` repository for the accepted task {task['id']}: {task['title']}.\n\n"
-            f"Edit only files of this repository (modules/, adr/, ops/ and README.md). Change only the statements the work "
-            f"makes false, keep the wording of the file, and add an ADR in adr/ only for a new decision that is hard to "
-            f"reverse. If the documentation is already correct, change nothing and say so.\n\n"
-            f"What the implementer reported:\n{run.get('summary') or '(no summary)'}\n\n"
+            f"What the documentation must learn, as the implementer reported it (check each line against the changes; "
+            f"drop what they do not show):\n{learned}\n\n"
+            f"Rules:\n"
+            f"- Edit only modules/, adr/, ops/ and README.md. Factory refuses a run that touches anything else.\n"
+            f"- Durable facts only: behaviour, rules, routes, fields, commands, roles, decisions. Never logs, run summaries, "
+            f"costs or turns, test output, evidence or worktree paths, pull request links, the dates of a run, board notes "
+            f"or a story of the task (\"in this task we...\"). Factory refuses a run that adds them.\n"
+            f"- No duplicates: before you write a fact, search the brain for its subject (Grep). When a document already "
+            f"covers it, change that document; never add a second document or section on the same subject, and link to a "
+            f"fact instead of repeating it.\n"
+            f"- Change only the statements the work makes false or adds, and keep the wording and structure of the file.\n"
+            f"- An ADR in adr/ only for a new decision that is hard to reverse, numbered after the last one; never edit an "
+            f"accepted ADR, supersede it. List every new document in README.md.\n"
+            f"- If the documentation is already correct, change nothing and say so.\n\n"
+            f"What the implementer reported:\n{_clip(run.get('summary'), 6000) or '(no summary)'}\n\n"
             f"Changes of the accepted task:\n{changes or '(not available: rely on the summary)'}")
 
 
@@ -2486,6 +2682,12 @@ def curate_task(path, task_id):
         repos = task_repository_ids(task)
         if (task.get("state") != "done" or task.get("curated") or run.get("status") != "completed" or not repos
                 or CURATOR_REPOSITORY in repos):
+            return None
+        if run.get("knowledge") == []:
+            # The implementer said nothing documented changes: no documentation run, and the reason stays on the task.
+            task["curated"] = "none"
+            add_note(task, "No documentation task: the implementer reported `Knowledge: none`, so the brain does not "
+                           "change. If it should, create a Docs task by hand.", "kanvas")
             return None
         group = next((g for g in board["groups"] if g["id"] == task.get("group")), None)
         doc = add_task(board, f"Docs: {task['title']}", group, f"Documentation for {task['id']}, kept up to date by the curator.",
@@ -3082,7 +3284,7 @@ def docs_roots(board, path):
     roots = []
     for repo_id, repo in (config["repositories"] if config else {}).items():
         if repo_id == CURATOR_REPOSITORY:
-            roots.append((repo_id, repo["path"]))
+            roots.append((repo_id, brain_folder(config)))
             continue
         for sub_folder in ("adr", "docs"):
             folder = os.path.join(repo["path"], sub_folder)
@@ -3386,7 +3588,7 @@ def inbox_prompt(board, task, config):
                            if t["state"] not in ("develop", "done", "production", "discarded") and t["id"] != task["id"])[:6000] or "(none)"
     repos = ", ".join(f"{k}: {v['name']}" for k, v in config["repositories"].items() if k != CURATOR_REPOSITORY) or "none"
     roles = ", ".join(r for r in config["agents"] if r not in ("reviewer", "reviewer-strong", "curator", "designer", "po"))
-    brain = config["repositories"].get(CURATOR_REPOSITORY, {}).get("path")
+    brain = brain_folder(config)
     docs = f"The documentation is in {brain} (modules, adr, ops)." if brain else "Read the documentation you find in the project."
     return f"""You are the product owner of the Factory board "{board['title']}". The owner sends you, from their phone, a raw idea or an incident that someone reported. Turn it into a well-formed task with as little work for the owner as possible: infer everything you can from the project, and ask only what you cannot infer, at most 3 questions.
 

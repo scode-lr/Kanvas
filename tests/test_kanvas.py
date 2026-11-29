@@ -2893,6 +2893,220 @@ class AutomationTests(TempBoard):
                 self.assertFalse(self.get("DV-02").get("curated"))
                 self.assertEqual(len(kanvas.load_board(self.path)["tasks"]), len(board["tasks"]))
 
+    # --- The brain: current documentation before each run, the Knowledge block and a stricter curator (OPS-21) ---
+
+    def brain_remote(self):
+        """A `brain` repository on main whose origin is a bare repository, and a function that adds a commit to origin."""
+        bare = os.path.join(self.dir, "brain-origin.git")
+        brain = os.path.join(self.dir, "brain")
+        other = os.path.join(self.dir, "brain-other")
+        run = lambda *a, cwd: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", bare], check=True, capture_output=True)
+        for folder in (brain, other):
+            subprocess.run(["git", "clone", "-q", bare, folder], check=True, capture_output=True)
+            run("config", "user.email", "test@example.com", cwd=folder)
+            run("config", "user.name", "Test", cwd=folder)
+        with open(os.path.join(other, "README.md"), "w", encoding="utf-8") as f:
+            f.write("brain v1\n")
+        run("add", "README.md", cwd=other)
+        run("commit", "-q", "-m", "v1", cwd=other)
+        run("push", "-q", "origin", "HEAD:main", cwd=other)
+        run("fetch", "-q", "origin", cwd=brain)
+        run("checkout", "-q", "-b", "feature/local-work", "origin/main", cwd=brain)
+
+        def publish(text):
+            with open(os.path.join(other, "README.md"), "w", encoding="utf-8") as f:
+                f.write(text)
+            run("commit", "-q", "-am", text.strip(), cwd=other)
+            run("push", "-q", "origin", "HEAD:main", cwd=other)
+        return brain, publish
+
+    def brain_config(self, brain_path, **automation):
+        front = os.path.join(self.dir, "front")
+        os.makedirs(front, exist_ok=True)
+        board = self.automated_board(front)
+        board["automation"]["repositories"].append({"id": "brain", "name": "Brain", "path": brain_path, "base": "origin/main"})
+        board["automation"].update(automation)
+        write_board(self.path, board)
+        return kanvas.automation_config(board, self.path)
+
+    def test_the_brain_snapshot_follows_what_was_merged_and_leaves_the_checkout_alone(self):
+        brain, publish = self.brain_remote()
+        config = self.brain_config(brain)
+        first = kanvas.refresh_brain(config)
+        self.assertEqual(first["error"], "")
+        self.assertEqual(first["path"], os.path.join(config["worktrees"], "_brain"))
+        with open(os.path.join(first["path"], "README.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "brain v1\n")
+        publish("brain v2\n")
+        # An agent that wrote in the snapshot by mistake loses it at the next refresh.
+        with open(os.path.join(first["path"], "stray.md"), "w", encoding="utf-8") as f:
+            f.write("x")
+        second = kanvas.refresh_brain(config)
+        with open(os.path.join(second["path"], "README.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "brain v2\n")
+        self.assertFalse(os.path.exists(os.path.join(second["path"], "stray.md")))
+        self.assertNotEqual(first["commit"], second["commit"])
+        current = subprocess.run(["git", "-C", brain, "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(current, "feature/local-work")
+        with open(os.path.join(brain, "README.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "brain v1\n")
+        self.assertEqual(kanvas.brain_folder(config), second["path"])
+        self.assertEqual(dict(kanvas.docs_roots(kanvas.load_board(self.path), self.path))["brain"], second["path"])
+
+    def test_an_unreachable_brain_never_stops_a_run_and_says_why(self):
+        brain, _ = self.brain_remote()
+        config = self.brain_config(brain)
+        self.assertEqual(kanvas.refresh_brain(config)["error"], "")
+        subprocess.run(["git", "-C", brain, "remote", "set-url", "origin", os.path.join(self.dir, "gone.git")],
+                       check=True, capture_output=True)
+        offline = kanvas.refresh_brain(config)
+        self.assertIn("could not fetch origin", offline["error"])
+        self.assertEqual(offline["path"], kanvas.brain_snapshot_path(config))
+        self.assertIn("may not be current", kanvas.brain_prompt(offline))
+
+    def test_the_brain_refresh_can_be_switched_off_and_needs_a_brain(self):
+        brain, _ = self.brain_remote()
+        self.assertIsNone(kanvas.refresh_brain(self.brain_config(brain, brain=False)))
+        self.assertEqual(kanvas.brain_folder(self.brain_config(brain, brain=False)), brain)
+        front = os.path.join(self.dir, "front")
+        self.assertIsNone(kanvas.refresh_brain(kanvas.automation_config(self.automated_board(front), self.path)))
+        board = self.automated_board(front)
+        board["automation"]["brain"] = "yes"
+        with self.assertRaises(kanvas.KanvasError):
+            kanvas.automation_config(board, self.path)
+
+    def test_the_prompt_sends_the_implementer_to_the_brain_and_asks_for_a_knowledge_block(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        config = kanvas.automation_config(board, self.path)
+        task = kanvas.find_task(board, "DV-02")
+        brain = {"path": "/srv/brain-snapshot", "base": "origin/main", "commit": "abc1234", "error": ""}
+        prompt = kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo), brain=brain)
+        self.assertIn("/srv/brain-snapshot", prompt)
+        self.assertIn("origin/main at abc1234", prompt)
+        self.assertIn("modules/", prompt)
+        self.assertIn("adr/", prompt)
+        self.assertIn("Knowledge:", prompt)
+        self.assertIn("Knowledge: none", prompt)
+        curator = kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo), brain=brain, knowledge=False)
+        self.assertIn("/srv/brain-snapshot", curator)
+        self.assertNotIn("Knowledge block", curator)
+        self.assertNotIn("Documentation (the brain)", kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo)))
+
+    def test_the_knowledge_block_is_read_from_the_summary(self):
+        cases = (
+            ("Done.\n\nKnowledge:\n- modules/news.md: reads are counted once per user\n- adr/0016: x\n\n```\nE2E: passed\n```",
+             ["modules/news.md: reads are counted once per user", "adr/0016: x"]),
+            ("Done.\n**Knowledge:** none", []),
+            ("Done.\nKnowledge: none.", []),
+            ("Done.\nKnowledge:\n- none", []),
+            ("Knowledge: modules/forms.md: the export has a CSV", ["modules/forms.md: the export has a CSV"]),
+            ("Knowledge:\n- old\n\nRound 2\nKnowledge: none", []),
+            ("No block here; knowledge is power", None),
+            ("", None),
+        )
+        for summary, expected in cases:
+            with self.subTest(summary=summary[:30]):
+                self.assertEqual(kanvas.knowledge_block(summary), expected)
+
+    def test_a_run_keeps_the_knowledge_block_of_its_summary(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        events = [{"type": "result", "subtype": "success", "is_error": False, "num_turns": 3, "total_cost_usd": 0.05,
+                   "result": "Done.\n\nKnowledge:\n- modules/news.md: guests are not counted"}]
+        self.run_claude(repo, events, pulls=[self.agent_pull()])
+        self.assertEqual(self.get("DV-02")["work"]["automation"]["knowledge"], ["modules/news.md: guests are not counted"])
+        self.run_claude(repo, self.success_events(), pulls=[self.agent_pull()])
+        self.assertNotIn("knowledge", self.get("DV-02")["work"]["automation"])
+
+    def test_no_documentation_task_when_the_implementer_reported_knowledge_none(self):
+        write_board(self.path, self.accepted_board(knowledge=[]))
+        self.assertIsNone(kanvas.curate_task(self.path, "DV-02"))
+        task = self.get("DV-02")
+        self.assertEqual(task["curated"], "none")
+        self.assertIn("Knowledge: none", task["notes"][-1]["text"])
+        self.assertFalse([t for t in kanvas.load_board(self.path)["tasks"] if t["title"].startswith("Docs:")])
+        self.assertIsNone(kanvas.curate_task(self.path, "DV-02"))
+
+    def test_the_curator_plan_leads_with_the_knowledge_and_forbids_duplicates_and_logs(self):
+        write_board(self.path, self.accepted_board(knowledge=["modules/news.md: guests are not counted"]))
+        doc = self.get(kanvas.curate_task(self.path, "DV-02"))
+        plan = doc["work"]["plan"]
+        self.assertIn("- modules/news.md: guests are not counted", plan)
+        self.assertIn("No duplicates", plan)
+        self.assertIn("Grep", plan)
+        self.assertIn("Never logs", plan)
+        self.assertIn("Factory refuses", plan)
+        write_board(self.path, self.initial_board())
+        write_board(self.path, self.accepted_board())
+        plan = self.get(kanvas.curate_task(self.path, "DV-02"))["work"]["plan"]
+        self.assertIn("gave no Knowledge block", plan)
+
+    def curated_repo(self):
+        repo = os.path.join(self.dir, "brain-work")
+        git = lambda *a: subprocess.run(["git", "-C", repo, *a], check=True, capture_output=True, text=True)
+        os.makedirs(os.path.join(repo, "modules"))
+        subprocess.run(["git", "init", "-q", repo], check=True, capture_output=True)
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        with open(os.path.join(repo, "modules", "news.md"), "w", encoding="utf-8") as f:
+            f.write("# News\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+        base = git("rev-parse", "HEAD").stdout.strip()
+
+        def change(name, text):
+            os.makedirs(os.path.dirname(os.path.join(repo, name)) or repo, exist_ok=True)
+            with open(os.path.join(repo, name), "a", encoding="utf-8") as f:
+                f.write(text)
+            git("add", ".")
+            git("commit", "-q", "-m", "docs")
+        return repo, base, change
+
+    def test_the_curator_may_only_add_durable_documentation(self):
+        repo, base, change = self.curated_repo()
+        change("modules/news.md", "Guests are not counted in reads.\n")
+        change("README.md", "- [news](modules/news.md)\n")
+        self.assertEqual(kanvas.curator_violations(repo, base), [])
+        change("src/app.ts", "x\n")
+        change("modules/news.md", "(Claude: 12 turns, $0.40)\nEvidence: C:\\Projects\\tactical\\.kanvas\\evidence\\AN-04\\\n")
+        found = " | ".join(kanvas.curator_violations(repo, base))
+        self.assertIn("src/app.ts", found)
+        self.assertIn("cost line", found)
+        self.assertIn("evidence", found)
+
+    def test_a_documentation_run_that_breaks_the_rules_is_not_published(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        brain = [{"id": "brain", "name": "Brain", "path": repo, "base": "origin/main", "branch": "feature/DV-02",
+                  "worktree": repo, "commit": "a" * 40}]
+        board = self.automated_board(repo)
+        board["automation"]["repositories"].append({"id": "brain", "name": "Brain", "path": repo, "base": "HEAD"})
+        task = kanvas.find_task(board, "DV-02")
+        task["definition"].update(agent="curator", repositories=["brain"])
+        task["work"]["repositories"] = ["brain"]
+        write_board(self.path, board)
+
+        def completed(command, **kwargs):
+            with open(os.path.join(self.dir, ".kanvas", "runs", "dv-02.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(self.success_events()[0]) + "\n")
+            return mock.Mock(returncode=0)
+
+        publish = mock.Mock(return_value=[])
+        with mock.patch.object(kanvas, "prepare_automation_worktrees", return_value=brain), \
+             mock.patch.object(kanvas, "refresh_brain", return_value=None), \
+             mock.patch.object(kanvas, "curator_violations", return_value=["it added the cost line of a run"]), \
+             mock.patch.object(kanvas, "publish_pull_requests", publish), mock.patch.object(kanvas, "save_changes"), \
+             mock.patch.object(kanvas, "agent_run", side_effect=completed):
+            kanvas.run_automation(self.path, "DV-02")
+        run = self.get("DV-02")["work"]["automation"]
+        self.assertEqual(run["status"], "failed")
+        self.assertIn("did not publish this documentation run", run["summary"])
+        self.assertNotIn("knowledge", run)
+        publish.assert_not_called()
+
     def test_usage_needs_automation(self):
         self.assertIn("Automation is not enabled", self.fails("usage"))
 
