@@ -3859,6 +3859,169 @@ class AutomationTests(TempBoard):
         self.assertEqual([r["missed"] for r in rows if r["case"] == "g2"], [False, False])
         self.assertEqual(kanvas.bench_score("explain", {"expect": ["npm ci", "registry"]}, None, "npm ci could not reach it"), 0.5)
 
+    # --- Design in the app's own catalog (OPS-25) ---
+
+    REGISTRY = ("import { Type } from '@angular/core';\nexport const TASK_DESIGNS = [\n"
+                "  { id: 'example', title: 'Example', states: ['ready', 'empty'], load: () => import('./example.design') },\n];\n")
+
+    def catalog_front(self):
+        """A front repository with the design catalog, and the task's worktree of it on its own branch."""
+        repo = os.path.join(self.dir, "front")
+        git = lambda *a, cwd=repo: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True)
+        os.makedirs(os.path.join(repo, "src", "app", "design", "tasks"))
+        git("init", "-q", "-b", "dev")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        with open(os.path.join(repo, "src", "app", "design", "tasks", "designs.ts"), "w", encoding="utf-8") as f:
+            f.write(self.REGISTRY)
+        git("add", ".")
+        git("commit", "-q", "-m", "catalog")
+        worktree = os.path.join(self.dir, "wt", "front")
+        git("worktree", "add", "-q", "-b", "feature/DV-02", worktree)
+        return repo, worktree
+
+    def catalog_board(self, repo, **catalog):
+        board = self.automated_board(repo)
+        board["automation"]["design"] = {"catalog": {"app": "voltregacf.hub", **catalog}}
+        board["automation"]["agents"] = {"designer": {"mcp_config": ".mcp.figma.json", "allowed_tools": ["Read", "mcp__figma__use_figma"]}}
+        return board
+
+    def fake_catalog_designer(self, worktree, write=True, register=True):
+        def fake_run(command, **kwargs):
+            self.design_call = {"command": command, "prompt": kwargs["input"], "cwd": kwargs["cwd"]}
+            tasks = os.path.join(worktree, "src", "app", "design", "tasks")
+            if write:
+                with open(os.path.join(tasks, "dv-02.design.ts"), "w", encoding="utf-8") as f:
+                    f.write("export class Dv02DesignComponent {}\n")
+            if register:
+                with open(os.path.join(tasks, "designs.ts"), "a", encoding="utf-8") as f:
+                    f.write("TASK_DESIGNS.push({ id: 'dv-02', title: 'Teams', states: ['ready', 'empty', 'loading'], load: () => import('./dv-02.design') });\n")
+            event = {"type": "result", "subtype": "success", "is_error": False, "result": "**Goal**: coordinators see their teams."}
+            kwargs["stdout"].write(json.dumps(event) + "\n")
+            return mock.Mock(returncode=0)
+        return mock.patch.object(kanvas, "agent_run", side_effect=fake_run)
+
+    def worktree_of(self, repo, worktree):
+        return [{"id": "front", "name": "Frontend", "path": repo, "base": "dev", "branch": "feature/DV-02",
+                 "worktree": worktree, "commit": "a" * 40}]
+
+    def test_the_catalog_is_off_unless_a_board_names_the_app_to_serve(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        board["automation"]["design"] = True
+        self.assertIsNone(kanvas.automation_config(board, self.path)["design"]["catalog"])
+        board["automation"]["design"] = {"catalog": {"app": "voltregacf.hub"}}
+        self.assertEqual(kanvas.automation_config(board, self.path)["design"]["catalog"],
+                         {"repository": "front", "app": "voltregacf.hub", "folder": "src/app/design/tasks",
+                          "registry": "designs.ts", "port": 4300})
+        for bad in ({}, {"app": "x y"}, {"app": "a", "folder": "../x"}, {"app": "a", "registry": "/etc/x"}, {"app": "a", "port": 0}, "yes"):
+            board["automation"]["design"] = {"catalog": bad}
+            with self.assertRaises(kanvas.KanvasError):
+                kanvas.automation_config(board, self.path)
+
+    def test_the_states_of_a_design_are_read_from_its_registry_entry(self):
+        repo, worktree = self.catalog_front()
+        catalog = {"folder": "src/app/design/tasks", "registry": "designs.ts"}
+        self.assertIsNone(kanvas.catalog_states(worktree, catalog, "DV-02"))
+        self.assertEqual(kanvas.catalog_states(worktree, catalog, "example"), ["ready", "empty"])
+        self.assertEqual(kanvas.catalog_class("PL-18"), "Pl18DesignComponent")
+
+    def test_the_designer_writes_its_design_in_the_catalog_and_factory_commits_and_screenshots_it(self):
+        repo, worktree = self.catalog_front()
+        write_board(self.path, self.catalog_board(repo))
+        shots = {"ready": {"mobile": "design/v1-ready/design-mobile.png"}}
+        with self.fake_catalog_designer(worktree), \
+             mock.patch.object(kanvas, "prepare_automation_worktrees", return_value=self.worktree_of(repo, worktree)), \
+             mock.patch.object(kanvas, "render_design", return_value=shots) as render:
+            status, _ = kanvas.run_design(self.path, "DV-02")
+        self.assertEqual(status, "pending")
+        command = self.design_call["command"]
+        self.assertEqual(self.design_call["cwd"], worktree)
+        self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep,Edit,Write")
+        self.assertNotIn("--mcp-config", command)
+        self.assertIn("Bash", command[command.index("--disallowedTools") + 1:])
+        prompt = self.design_call["prompt"]
+        for text in ("src/app/design/tasks/dv-02.design.ts", "Dv02DesignComponent", "designs.ts", "No HTML mockup"):
+            self.assertIn(text, prompt)
+        self.assertEqual(render.call_args.args[3:6], ("DV-02", 1, ["ready", "empty", "loading"]))
+        design = self.get("DV-02")["work"]["design"]
+        self.assertEqual((design["status"], design["round"]), ("pending", 1))
+        self.assertNotIn("mockup", design)
+        catalog = design["catalog"]
+        self.assertEqual((catalog["file"], catalog["branch"], catalog["states"], catalog["shots"]),
+                         ("src/app/design/tasks/dv-02.design.ts", "feature/DV-02", ["ready", "empty", "loading"], shots))
+        log = subprocess.run(["git", "-C", worktree, "log", "-1", "--format=%an %s"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(log, "Factory design(DV-02): proposal v1")
+        self.assertEqual(design["history"][-1]["catalog"], catalog)
+
+    def test_a_design_that_is_missing_or_not_registered_fails_with_the_reason(self):
+        for write, register, reason in ((False, True, "did not write"), (True, False, "is not registered")):
+            with self.subTest(reason=reason):
+                repo, worktree = self.catalog_front()
+                write_board(self.path, self.catalog_board(repo))
+                with self.fake_catalog_designer(worktree, write=write, register=register), \
+                     mock.patch.object(kanvas, "prepare_automation_worktrees", return_value=self.worktree_of(repo, worktree)), \
+                     mock.patch.object(kanvas, "render_design") as render:
+                    status, message = kanvas.run_design(self.path, "DV-02")
+                self.assertEqual(status, "failed")
+                self.assertIn(reason, message)
+                render.assert_not_called()
+                self.assertEqual(self.get("DV-02")["work"]["design"]["status"], "failed")
+                shutil.rmtree(os.path.join(self.dir, "front"), ignore_errors=True)
+                shutil.rmtree(os.path.join(self.dir, "wt"), ignore_errors=True)
+                write_board(self.path, self.initial_board())
+
+    def test_without_a_browser_the_design_cannot_be_shown_and_says_why(self):
+        repo, worktree = self.catalog_front()
+        config = kanvas.automation_config(self.catalog_board(repo), self.path)
+        with mock.patch.object(kanvas, "find_browser", return_value=None):
+            with self.assertRaises(kanvas.KanvasError) as caught:
+                kanvas.render_design(config, config["design"]["catalog"], worktree, "DV-02", 1, ["ready"], self.dir)
+        self.assertIn("no browser", str(caught.exception))
+
+    def test_the_implementer_builds_from_the_approved_catalog_design(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.catalog_board(repo)
+        task = kanvas.find_task(board, "DV-02")
+        task["work"]["design"] = {"status": "approved", "text": "Teams list", "round": 2,
+                                  "catalog": {"file": "src/app/design/tasks/dv-02.design.ts", "states": ["ready"],
+                                              "shots": {"ready": {"mobile": "design/v2-ready/design-mobile.png"}}}}
+        config = kanvas.automation_config(board, self.path)
+        prompt = kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo), figma=True)
+        self.assertIn("The approved design is code, already on this branch", prompt)
+        self.assertIn("src/app/design/tasks/dv-02.design.ts", prompt)
+        self.assertIn("design/v2-ready/design-mobile.png", prompt)
+        self.assertIn("compare them with the approved design's screenshots", prompt)
+        self.assertNotIn("Figma is the reference", prompt)
+
+    def test_screenshots_use_the_project_s_playwright_for_an_exact_phone_viewport(self):
+        folder = os.path.join(self.dir, "shots")
+        bin_dir = os.path.join(self.dir, "front", "node_modules", ".bin")
+        os.makedirs(bin_dir)
+        self.assertIsNone(kanvas.find_playwright(os.path.join(self.dir, "front")))
+        cli = os.path.join(bin_dir, "playwright.cmd" if os.name == "nt" else "playwright")
+        open(cli, "w").close()
+        self.assertEqual(kanvas.find_playwright(os.path.join(self.dir, "front")), cli)
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command)
+            out = command[-1] if command[1] == "screenshot" else command[-2].split("=", 1)[1]
+            with open(out, "wb") as f:
+                f.write(b"png")
+            return mock.Mock(returncode=0, stderr="", stdout="")
+        with mock.patch.object(kanvas.subprocess, "run", side_effect=run):
+            kanvas.take_shots("/usr/bin/google-chrome", "http://localhost:4300/design/tasks/x", folder, wait=8, playwright=cli)
+            kanvas.take_shots("/usr/bin/google-chrome", "http://localhost:4300/design/tasks/x", folder)
+        self.assertEqual(commands[0][:4], [cli, "screenshot", "--channel", "chrome"])
+        self.assertIn("--viewport-size=390,844", commands[0])
+        self.assertIn("--wait-for-timeout=8000", commands[0])
+        self.assertEqual([c for c in commands[1:3] if "--viewport-size=820,1180" in c], [commands[1]])
+        self.assertEqual(commands[3][0], "/usr/bin/google-chrome")
+        self.assertIn("--window-size=390,844", commands[3])
+
     def test_usage_needs_automation(self):
         self.assertIn("Automation is not enabled", self.fails("usage"))
 

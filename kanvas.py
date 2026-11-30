@@ -1459,13 +1459,21 @@ def automation_prompt(board, task, config, worktrees, round_no=1, feedback="", b
               + (f"\nThe approved mockup (the exact look the human accepted, to be rebuilt with the application's own "
                  f"components and styles, not pasted):\n```html\n{approved['mockup']}\n```\n" if approved.get("mockup") else "")
               if approved.get("status") == DESIGN_APPROVED and approved.get("text") else "")
-    in_figma = figma_prompt(approved, config) if design and figma else ""
+    in_figma = figma_prompt(approved, config) if design and figma and not approved.get("catalog") else ""
+    built = approved.get("catalog") if isinstance(approved.get("catalog"), dict) else None
+    if design and built:
+        shots = ", ".join(f"{state}: {', '.join(sorted(v.values()))}" for state, v in (built.get("shots") or {}).items())
+        design += (f"\nThe approved design is code, already on this branch of the front: `{built['file']}`, registered in the "
+                   f"design catalog. Build the real screen from it: reuse its markup and the same shared components and "
+                   f"classes in the page (copy them; do not import the design component into the app), replace its sample "
+                   f"data with the real services, and keep the design file as the record of what was approved. Its "
+                   f"screenshots, approved by the human, are this task's evidence ({shots or 'none'}).\n")
     if design:
         design += in_figma + (
                    f"\nWhen the UI is built, look at the real result: run `kanvas --board \"{config['board']}\" shots <the html file, or the URL "
                    f"of the app you started> --task {task['id']}`. It saves screenshots at phone, iPad and desktop size as this task's "
                    f"evidence, where the human compares them with the design. Open them with Read, compare them with "
-                   + ("get_screenshot of the same Figma frames" if in_figma else "the mockup")
+                   + ("get_screenshot of the same Figma frames" if in_figma else "the approved design's screenshots" if built else "the mockup")
                    + f" and fix what differs before you finish. Stop any server you started.\n")
     followup = ""
     if round_no > 1:
@@ -2409,9 +2417,9 @@ def design_settings(value):
     """`automation.design`: whether a task that changes one of these repositories gets a UI/UX design proposal that the
     human approves before the implementer starts."""
     if value is None:
-        return {"enabled": True, "repositories": ["front"]}
+        return {"enabled": True, "repositories": ["front"], "figma": "", "catalog": None}
     if isinstance(value, bool):
-        return {"enabled": value, "repositories": ["front"]}
+        return {"enabled": value, "repositories": ["front"], "figma": "", "catalog": None}
     if not isinstance(value, dict):
         raise KanvasError("automation.design must be true, false or an object")
     repositories = value.get("repositories", ["front"])
@@ -2421,7 +2429,31 @@ def design_settings(value):
     if figma is not None and not isinstance(figma, str):
         raise KanvasError("automation.design.figma must be the URL of a Figma file")
     return {"enabled": _flag(value.get("enabled"), True, "automation.design.enabled"), "repositories": repositories,
-            "figma": figma or ""}
+            "figma": figma or "", "catalog": catalog_settings(value.get("catalog"))}
+
+
+def catalog_settings(value):
+    """`automation.design.catalog`: the designer designs in the app's own design catalog (a folder of the front where each
+    task's design is code built with the app's components) instead of describing it and drawing a mockup. `app` names the
+    Angular project to serve; `repository`, `folder`, `registry` and `port` have defaults. Off when left out."""
+    if value is None or value is False:
+        return None
+    if not isinstance(value, dict):
+        raise KanvasError("automation.design.catalog must be an object with at least the `app` to serve")
+    app = value.get("app")
+    if not isinstance(app, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", app):
+        raise KanvasError("automation.design.catalog.app must name the Angular project to serve, such as voltregacf.hub")
+    folder = value.get("folder", "src/app/design/tasks")
+    registry = value.get("registry", "designs.ts")
+    for key, item in (("folder", folder), ("registry", registry)):
+        if (not isinstance(item, str) or not item or ".." in item.replace("\\", "/").split("/") or os.path.isabs(item)
+                or item.startswith(("/", "\\"))):
+            raise KanvasError(f"automation.design.catalog.{key} must be a path inside the repository")
+    repository = value.get("repository", "front")
+    if not isinstance(repository, str) or not repository:
+        raise KanvasError("automation.design.catalog.repository must be a repository id")
+    return {"repository": repository, "app": app, "folder": folder.strip("/"), "registry": registry,
+            "port": _positive_int(value.get("port"), 4300, "automation.design.catalog.port")}
 
 
 def ci_settings(value):
@@ -2600,8 +2632,18 @@ def find_browser():
     return next(filter(os.path.isfile, candidates), None)
 
 
-def take_shots(browser, target, folder, wait=4):
-    """Saves design-mobile.png, design-ipad.png and design-web.png of `target` (a URL or an HTML file) in `folder`."""
+def find_playwright(folder):
+    """The Playwright command line of a project (its node_modules), or None. It sets the viewport exactly, which a headless
+    Chrome on its own does not do below its minimum window width, so phone screenshots are laid out as on a phone."""
+    if not folder:
+        return None
+    found = os.path.join(folder, "node_modules", ".bin", "playwright.cmd" if os.name == "nt" else "playwright")
+    return found if os.path.isfile(found) else None
+
+
+def take_shots(browser, target, folder, wait=4, playwright=None):
+    """Saves design-mobile.png, design-ipad.png and design-web.png of `target` (a URL or an HTML file) in `folder`. With a
+    Playwright command line it drives the same browser with an exact viewport; without one it runs the browser headless."""
     url = target if re.match(r"(https?|file)://", target) else "file:///" + os.path.abspath(target).replace(os.sep, "/").lstrip("/")
     if not re.match(r"(https?|file)://", target) and not os.path.isfile(target):
         raise KanvasError(f"{target} is not a file or a URL")
@@ -2612,9 +2654,14 @@ def take_shots(browser, target, folder, wait=4):
         if os.path.exists(out):
             os.remove(out)
         with tempfile.TemporaryDirectory(prefix="kanvas-shot-") as profile:
-            command = [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-sandbox",
-                       "--disable-extensions", f"--user-data-dir={profile}", f"--window-size={width},{height}",
-                       f"--virtual-time-budget={int(wait * 1000)}", f"--screenshot={out}", url]
+            if playwright:
+                channel = "msedge" if "edge" in os.path.basename(str(browser)).lower() else "chrome"
+                command = [playwright, "screenshot", "--channel", channel, f"--viewport-size={width},{height}",
+                           f"--wait-for-timeout={int(wait * 1000)}", url, out]
+            else:
+                command = [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-sandbox",
+                           "--disable-extensions", f"--user-data-dir={profile}", f"--window-size={width},{height}",
+                           f"--virtual-time-budget={int(wait * 1000)}", f"--screenshot={out}", url]
             try:
                 proc = subprocess.run(command, capture_output=True, text=True, timeout=90, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
             except subprocess.TimeoutExpired:
@@ -2634,7 +2681,7 @@ def cmd_shots(args):
     browser = find_browser()
     if not browser:
         raise KanvasError("No browser to take the screenshots: install Chrome, Chromium or Edge, or set KANVAS_BROWSER to it")
-    for shot in take_shots(browser, args.target, folder, args.wait):
+    for shot in take_shots(browser, args.target, folder, args.wait, playwright=find_playwright(os.getcwd())):
         print(shot)
 
 
@@ -3355,6 +3402,179 @@ Then end with the mockup, so the human sees the design as it will look instead o
 """
 
 
+DESIGN_STATES = ("ready", "empty", "loading", "error")
+CATALOG_TOOLS = ["Read", "Glob", "Grep", "Edit", "Write"]
+
+
+def catalog_slug(task_id):
+    return automation_slug(task_id)
+
+
+def catalog_class(task_id):
+    return "".join(part.capitalize() for part in re.split(r"[^A-Za-z0-9]+", str(task_id)) if part) + "DesignComponent"
+
+
+def catalog_design_prompt(task, config, catalog, worktree, previous, feedback):
+    definition = task.get("definition") if isinstance(task.get("definition"), dict) else {}
+    work = task.get("work") if isinstance(task.get("work"), dict) else {}
+    slug = catalog_slug(task["id"])
+    folder = catalog["folder"]
+    again = (f"\nYour previous proposal:\n{_clip(previous, 6000)}\n\nThe human asked for these changes; address every one, by "
+             f"editing the same design file:\n{feedback or '(no written feedback)'}\n" if previous else "")
+    return f"""You are the UI/UX designer for Factory task {task['id']}: {task['title']}. You design in the application's own design catalog: the design is code, built with the app's real components and shared styles, so the human approves exactly what will be built. Nobody has built the task yet; you write only its design.
+
+Your working folder is the task's branch of the front: {worktree}
+
+Product outcome: {definition.get('outcome') or task.get('desc') or '(not supplied)'}
+Needs and constraints: {definition.get('needs') or '(not supplied)'}
+Acceptance criteria: {definition.get('acceptance') or '(not supplied)'}
+Non-goals: {definition.get('non_goals') or '(none)'}
+Technical plan: {_clip(work.get('plan'), 3000) or '(not supplied)'}
+{again}
+First read the front's CLAUDE.md (sections "Shared SCSS" and "Design catalog"), `{os.path.dirname(folder)}` (the catalog: its components page shows the shared pieces with their inputs), `{folder}/{catalog['registry']}` and `{folder}/example.design.ts` (how a design is written), and one or two existing screens that resemble this one.
+
+Then:
+1. Write `{folder}/{slug}.design.ts`: a standalone component `{catalog_class(task['id'])}` that draws the screen of this task with believable sample data. Only the app's shared components and classes (buttons `btn-*`, `app-*` components, form and card classes, tokens): no new colours, fonts, sizes or look-alike classes; local styles only for layout. No services, no HTTP, no router calls. It takes `readonly state = input<DesignState>('ready')` and shows each state the screen has (`ready`, `empty`, `loading`, and `error` only if a shared error state exists). Mobile first: it is screenshotted at 390, 820 and 1280 px and must adapt with the app's own breakpoints and shared classes.
+2. Register it in `{folder}/{catalog['registry']}`: an entry with id `'{slug}'`, a title, the states it shows and its `load`.
+3. Change nothing else. If the screen needs a shared component or style that does not exist, design with what exists and say so under Open questions.
+Do not run builds, tests or git: Factory builds the catalog, screenshots each state for the human and commits your design.
+
+Answer in the language the task is written in, in markdown, under 500 words: **Goal** (who uses it, per role), **Layout** (mobile, then what changes on tablet and web), **Reuse** (the shared components and styles, with their paths), **States**, **Texts**, **Open questions** (or say there are none). No HTML mockup.
+"""
+
+
+def catalog_states(worktree, catalog, task_id):
+    """The states a registered design shows, read from its registry entry, or None when it is not registered."""
+    slug = catalog_slug(task_id)
+    try:
+        with open(os.path.join(worktree, catalog["folder"], catalog["registry"]), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    match = re.search(r"""id:\s*['"]""" + re.escape(slug) + r"""['"][\s\S]*?states:\s*\[([^\]]*)\]""", text)
+    if not match:
+        return None
+    states = [x for x in re.findall(r"""['"]([a-z]+)['"]""", match.group(1)) if x in DESIGN_STATES]
+    return states or ["ready"]
+
+
+def commit_design(worktree, catalog, task_id, round_no):
+    """Commits the design files of the task on its branch, as Factory. Returns the commit, or "" when nothing changed."""
+    _git(worktree, "add", "--", catalog["folder"])
+    if not _git(worktree, "diff", "--cached", "--name-only"):
+        return ""
+    _git(worktree, "-c", "user.name=Factory", "-c", "user.email=factory@kanvas.local", "commit", "-q", "-m",
+         f"design({task_id}): proposal v{round_no}")
+    return _git(worktree, "rev-parse", "--short", "HEAD")
+
+
+CATALOG_BUILD_SECONDS = 600
+CATALOG_INSTALL_SECONDS = 1200
+
+
+def _free_port(start):
+    for port in range(start, start + 50):
+        if port_free("127.0.0.1", port):
+            return port
+    raise KanvasError(f"No free port from {start} to {start + 49} to serve the design catalog")
+
+
+def render_design(config, catalog, worktree, task_id, round_no, states, evidence):
+    """Serves the catalog from the task's worktree and screenshots each state of the design at phone, iPad and desktop
+    size into the task's evidence (`design/v<round>-<state>/design-<device>.png`). Returns {state: {device: path}} with
+    paths relative to the evidence folder. Raises with the reason when it cannot."""
+    browser = find_browser()
+    if not browser:
+        raise KanvasError("no browser to screenshot the design: install Chrome or Chromium, or set KANVAS_BROWSER")
+    npm, npx = shutil.which("npm"), shutil.which("npx")
+    if not npm or not npx:
+        raise KanvasError("Node.js (npm and npx) is needed to serve the design catalog")
+    if not os.path.isdir(os.path.join(worktree, "node_modules")):
+        try:
+            install = subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=worktree, capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=CATALOG_INSTALL_SECONDS, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            raise KanvasError("npm ci did not finish in time in the task's front worktree")
+        if install.returncode:
+            raise KanvasError("npm ci failed in the task's front worktree: " + _clip((install.stderr or install.stdout).strip()[-600:], 600))
+    port = _free_port(catalog["port"])
+    slug = catalog_slug(task_id)
+    log_path = os.path.join(config["runs"], f"{slug}-catalog.log")
+    os.makedirs(config["runs"], exist_ok=True)
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+        server = subprocess.Popen([npx, "ng", "serve", catalog["app"], "--configuration", "development", "--port", str(port)],
+                                  cwd=worktree, stdout=log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+                                  start_new_session=os.name != "nt")
+    try:
+        base = f"http://localhost:{port}/design/tasks/{slug}"
+        deadline = time.monotonic() + CATALOG_BUILD_SECONDS
+        while True:
+            if server.poll() is not None:
+                with open(log_path, encoding="utf-8", errors="replace") as f:
+                    raise KanvasError("the catalog did not build: " + _clip(f.read().strip()[-800:], 800))
+            try:
+                with LOCAL.open(base, timeout=5) as answer:
+                    if answer.status == 200:
+                        break
+            except (urllib.error.URLError, OSError):
+                pass
+            if time.monotonic() > deadline:
+                raise KanvasError(f"the catalog did not answer in {CATALOG_BUILD_SECONDS // 60} minutes")
+            time.sleep(3)
+        shots = {}
+        for state in states:
+            folder = os.path.join(evidence, "design", f"v{round_no}-{state}")
+            saved = take_shots(browser, f"{base}?state={state}", folder, wait=8, playwright=find_playwright(worktree))
+            shots[state] = {os.path.basename(x)[len("design-"):-len(".png")]:
+                            os.path.relpath(x, evidence).replace(os.sep, "/") for x in saved}
+        return shots
+    finally:
+        kill_tree(server)
+
+
+def run_catalog_design(path, config, task, role, before):
+    """The designer's turn in catalog mode: it writes the task's design in the catalog of the task's front worktree, then
+    Factory commits it and screenshots each state. Returns (text, catalog record)."""
+    catalog = config["design"]["catalog"]
+    task_id = task["id"]
+    worktrees = prepare_automation_worktrees(task, config)
+    front = next((w for w in worktrees if w["id"] == catalog["repository"]), None)
+    if front is None:
+        raise KanvasError(f"the task does not include the {catalog['repository']} repository, where the design catalog is")
+    round_no = int(before.get("round") or 0) + 1
+    previous = before.get("text") if before.get("status") == DESIGN_CHANGES else ""
+    prompt = catalog_design_prompt(task, config, catalog, front["worktree"], previous, before.get("feedback") or "")
+    role = {**role, "allowed_tools": list(CATALOG_TOOLS), "disallowed_tools": list(CLAUDE_DISALLOWED_TOOLS) + ["Bash"]}
+    role.pop("mcp_config", None)
+    log = os.path.join(config["runs"], f"{automation_slug(task_id)}-design.jsonl")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    clear_stop(path, task_id)
+    with open(log, "w", encoding="utf-8", newline="\n") as output:
+        proc = agent_run(claude_command(config, [front], role), input=prompt, text=True, encoding="utf-8",
+                         errors="replace", stdout=output, stderr=subprocess.STDOUT, creationflags=flags,
+                         cwd=front["worktree"], env=agent_environment(),
+                         limits=agent_limits(config, role), stop=lambda: stop_requested(path, task_id))
+    clear_stop(path, task_id)
+    if stop_text(proc):
+        raise KanvasError(f"the designer did not finish. {stop_text(proc)}")
+    result = read_result(log)
+    text = str((result or {}).get("result") or "").strip()
+    if result is None or proc.returncode or result.get("is_error") or not text:
+        raise KanvasError(f"the designer could not make the proposal: {_clip(text or f'it exited with code {proc.returncode}. See {log}', 300)}")
+    rel = f"{catalog['folder']}/{catalog_slug(task_id)}.design.ts"
+    if not os.path.isfile(os.path.join(front["worktree"], *rel.split("/"))):
+        raise KanvasError(f"the designer did not write {rel}")
+    states = catalog_states(front["worktree"], catalog, task_id)
+    if states is None:
+        raise KanvasError(f"the design is not registered in {catalog['folder']}/{catalog['registry']} with id '{catalog_slug(task_id)}'")
+    commit = commit_design(front["worktree"], catalog, task_id, round_no)
+    evidence = evidence_folder(evidence_root(path), task_id)
+    if not evidence:
+        raise KanvasError("this board has no evidence folder for the task, where the screenshots go")
+    shots = render_design(config, catalog, front["worktree"], task_id, round_no, states, evidence)
+    return text, {"file": rel, "branch": front["branch"], "commit": commit, "states": states, "shots": shots}
+
+
 # While an agent designs or reviews a task the board marks it, and the page lets the human look at it and nothing else.
 # (A run of the implementer is already marked by its own status.) The page ignores a mark older than half an hour.
 def mark_busy(path, task_id, who):
@@ -3450,27 +3670,32 @@ def _run_design(path, task_id):
             raise KanvasError("The board does not define the agent role designer")
         before = design_of(task)
         os.makedirs(config["runs"], exist_ok=True)
-        log = os.path.join(config["runs"], f"{automation_slug(task_id)}-design.jsonl")
-        prompt = design_prompt(task, config, before.get("text") if before.get("status") == DESIGN_CHANGES else "",
-                               before.get("feedback") or "")
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        folders = [{"worktree": config["root"]}] + [{"worktree": config["repositories"][i]["path"]}
-                                                   for i in config["design"]["repositories"] if i in config["repositories"]]
-        clear_stop(path, task_id)
-        with open(log, "w", encoding="utf-8", newline="\n") as output:
-            proc = agent_run(claude_command(config, folders, role), input=prompt, text=True, encoding="utf-8",
-                             errors="replace", stdout=output, stderr=subprocess.STDOUT, creationflags=flags,
-                             cwd=config["root"], env=agent_environment(),
-                             limits=agent_limits(config, role), stop=lambda: stop_requested(path, task_id))
-        clear_stop(path, task_id)
-        if stop_text(proc):
-            raise KanvasError(f"the designer did not finish. {stop_text(proc)}")
-        result = read_result(log)
-        text = str((result or {}).get("result") or "").strip()
-        if result is None or proc.returncode or result.get("is_error") or not text:
-            detail = text or f"it exited with code {proc.returncode}. See {log}"
-            raise KanvasError(f"the designer could not make the proposal: {_clip(detail, 300)}")
-        text, mockup = split_design_reply(text)
+        catalog = None
+        if config["design"].get("catalog"):
+            text, catalog = run_catalog_design(path, config, task, role, before)
+            mockup = ""
+        else:
+            log = os.path.join(config["runs"], f"{automation_slug(task_id)}-design.jsonl")
+            prompt = design_prompt(task, config, before.get("text") if before.get("status") == DESIGN_CHANGES else "",
+                                   before.get("feedback") or "")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            folders = [{"worktree": config["root"]}] + [{"worktree": config["repositories"][i]["path"]}
+                                                       for i in config["design"]["repositories"] if i in config["repositories"]]
+            clear_stop(path, task_id)
+            with open(log, "w", encoding="utf-8", newline="\n") as output:
+                proc = agent_run(claude_command(config, folders, role), input=prompt, text=True, encoding="utf-8",
+                                 errors="replace", stdout=output, stderr=subprocess.STDOUT, creationflags=flags,
+                                 cwd=config["root"], env=agent_environment(),
+                                 limits=agent_limits(config, role), stop=lambda: stop_requested(path, task_id))
+            clear_stop(path, task_id)
+            if stop_text(proc):
+                raise KanvasError(f"the designer did not finish. {stop_text(proc)}")
+            result = read_result(log)
+            text = str((result or {}).get("result") or "").strip()
+            if result is None or proc.returncode or result.get("is_error") or not text:
+                detail = text or f"it exited with code {proc.returncode}. See {log}"
+                raise KanvasError(f"the designer could not make the proposal: {_clip(detail, 300)}")
+            text, mockup = split_design_reply(text)
     except Exception as e:
         def fail(board):
             t = find_task(board, task_id)
@@ -3493,9 +3718,9 @@ def _run_design(path, task_id):
             return None
         round_no, at = int(design.get("round") or 0) + 1, now_iso()
         entry = {"type": "proposal", "round": round_no, "at": at, "by": "designer", "text": text,
-                 **({"mockup": mockup} if mockup else {})}
+                 **({"mockup": mockup} if mockup else {}), **({"catalog": catalog} if catalog else {})}
         t.setdefault("work", {})["design"] = {"status": DESIGN_PENDING, "text": text, "round": round_no, "by": "designer", "at": at,
-                                              **({"mockup": mockup} if mockup else {}),
+                                              **({"mockup": mockup} if mockup else {}), **({"catalog": catalog} if catalog else {}),
                                               "history": (design_history(design) + [entry])[-DESIGN_HISTORY_LIMIT:]}
         add_note(t, "Design proposal ready: approve it or ask for changes before the implementation starts.", "designer")
         return t

@@ -4479,7 +4479,7 @@ async function startWorkDialog(t) {
 // A design made before the history existed starts from its current proposal.
 function designHistory(design) {
   if (design.history?.length) return design.history;
-  return design.text ? [{ type: "proposal", round: design.round || 1, at: design.at || "", by: design.by || "designer", text: design.text, mockup: design.mockup }] : [];
+  return design.text ? [{ type: "proposal", round: design.round || 1, at: design.at || "", by: design.by || "designer", text: design.text, mockup: design.mockup, catalog: design.catalog }] : [];
 }
 
 // The history as a timeline. A proposal that answers a comment says so, a comment says which version it answers, and the
@@ -4500,7 +4500,7 @@ function designTimeline(design, { current = null, onPick = null, compact = false
     return h("li", { class: `tl-item proposal${x.round === current ? " on" : ""}` }, h("span", { class: "tl-dot" }), h("div", { class: "tl-body" },
       h("div", { class: "tl-head" }, h("b", {}, `Designer · v${x.round}`), h("small", {}, when(x))),
       answers ? h("div", { class: "tl-sub" }, `Answers your comment on v${answers}`) : null,
-      onPick && x.mockup ? h("button", { type: "button", class: "ghost", disabled: x.round === current, onclick: () => onPick(x.round) },
+      onPick && (x.mockup || x.catalog?.shots) ? h("button", { type: "button", class: "ghost", disabled: x.round === current, onclick: () => onPick(x.round) },
         icon("eye"), x.round === current ? "Showing" : "Show this version") : null,
       !compact && x.text ? h("details", { class: "tl-spec" }, h("summary", {}, "Spec"),
         h("div", { class: "md design-text" }, ...x.text.split(/\n{2,}/).map((chunk) => h("p", {}, chunk)))) : null));
@@ -4535,13 +4535,21 @@ function deviceFrame(id, round, key, scale, caption = true, built = "") {
     caption ? h("figcaption", {}, h("b", {}, d.label), ` ${d.note}`) : null);
 }
 
+// A design made in the app's design catalog is shown by its screenshots, one set per state, which Factory took of the real
+// screen and keeps in the task's evidence.
+const catalogShot = (t, catalog, state, device) => {
+  const path = catalog?.shots?.[state]?.[device];
+  return path ? `evidence/${encodeURIComponent(t.id)}/${path.split("/").map(encodeURIComponent).join("/")}` : "";
+};
+const STATE_LABELS = { ready: "With data", empty: "Empty", loading: "Loading", error: "Error" };
+
 // The design on its own full screen: the three devices side by side or one at a time, the timeline of the conversation in a
 // drawer, and the answer (approve, or ask for changes) right there. Any earlier version can be shown again.
 function openDesignStudio(t) {
   const design = t.work.design, history = designHistory(design);
   const proposals = history.filter((x) => x.type === "proposal"), latest = proposals.length ? proposals[proposals.length - 1].round : 1;
   const waiting = design.status === "pending" && t.state === "doing" && !store.readOnly;
-  let view = "all", round = latest, source = "mockup", builtShots = {};
+  let view = "all", round = latest, source = "mockup", builtShots = {}, state = null;
   const canvas = h("div", { class: "studio-canvas" });
   const side = h("aside", { class: "studio-side", hidden: history.length < 2 });
   const sub = h("small", {});
@@ -4550,6 +4558,7 @@ function openDesignStudio(t) {
     ...views.map(([key, label]) => h("button", { type: "button", "data-view": key, onclick: () => { view = key; draw(); } }, label)));
   const sourceSeg = h("div", { class: "seg", role: "group", "aria-label": "Show", hidden: true },
     ...[["mockup", "Design"], ["built", "Built"]].map(([key, label]) => h("button", { type: "button", "data-source": key, onclick: () => { source = key; draw(); } }, label)));
+  const stateSeg = h("div", { class: "seg", role: "group", "aria-label": "State", hidden: true });
   const answer = h("div", { class: "studio-answer" });
   const root = h("div", { class: "studio", role: "dialog", "aria-label": `Design of ${t.id}` });
   const pick = (r) => { round = r; draw(); };
@@ -4560,12 +4569,17 @@ function openDesignStudio(t) {
     answer.hidden = round !== latest;
     side.replaceChildren(h("div", { class: "studio-side-head" }, "Timeline"), designTimeline(design, { current: round, onPick: pick }));
     seg.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
-    if (source !== "built" && !shown?.mockup) { canvas.replaceChildren(h("p", { class: "studio-empty" }, "This version has no mockup, only the spec in the timeline.")); return; }
+    const catalog = source !== "built" ? shown?.catalog : null, states = Object.keys(catalog?.shots || {});
+    if (catalog && !states.includes(state)) state = states[0] || null;
+    stateSeg.hidden = !catalog || states.length < 2;
+    stateSeg.replaceChildren(...states.map((key) => h("button", { type: "button", class: key === state ? "on" : "", onclick: () => { state = key; draw(); } }, STATE_LABELS[key] || key)));
+    if (source !== "built" && !shown?.mockup && !(catalog && state)) { canvas.replaceChildren(h("p", { class: "studio-empty" }, "This version has no mockup, only the spec in the timeline.")); return; }
     const keys = view === "all" ? ["mobile", "ipad", "web"] : [view], gap = 40;
     const sizes = keys.map((k) => deviceSize(DEVICES[k]));
     const room = { w: canvas.clientWidth - 64 - gap * (keys.length - 1), h: canvas.clientHeight - 48 - 30 };
     const scale = Math.max(0.1, Math.min(1, room.w / sizes.reduce((sum, x) => sum + x.w, 0), room.h / Math.max(...sizes.map((x) => x.h))));
-    canvas.replaceChildren(...keys.map((k) => deviceFrame(t.id, round, k, scale, true, source === "built" ? builtShots[k] || "" : "")));
+    canvas.replaceChildren(...keys.map((k) => deviceFrame(t.id, round, k, scale, true,
+      source === "built" ? builtShots[k] || "" : catalog ? catalogShot(t, catalog, state, k) : "")));
   };
   const close = () => { root.remove(); window.removeEventListener("resize", draw); document.removeEventListener("keydown", onKey, true); };
   const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
@@ -4576,6 +4590,7 @@ function openDesignStudio(t) {
     h("header", { class: "studio-bar" },
       h("div", { class: "studio-title" }, h("span", { class: "cid" }, t.id), h("b", {}, t.title), sub),
       sourceSeg,
+      stateSeg,
       seg,
       h("div", { class: "studio-actions" },
         h("button", { type: "button", onclick: () => { side.hidden = !side.hidden; draw(); } }, icon("note"), "Timeline"),
@@ -5244,13 +5259,14 @@ function fillPanel(panel, t) {
     const open = () => openDesignStudio(t);
     const section = h("section", { class: `p-sec design-card${waiting ? " waiting" : ""}` },
       h("div", { class: "section-head" }, "UI/UX design", h("span", { class: "count" }, label)),
-      design.mockup ? h("div", { class: "design-open", role: "button", tabindex: "0", title: "Open the design", onclick: open,
+      design.mockup || design.catalog?.shots ? h("div", { class: "design-open", role: "button", tabindex: "0", title: "Open the design", onclick: open,
         onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } } },
-        h("span", { class: "design-thumb" }, deviceFrame(t.id, design.round || 1, "mobile", 0.22, false)),
+        h("span", { class: "design-thumb" }, deviceFrame(t.id, design.round || 1, "mobile", 0.22, false,
+          design.mockup ? "" : catalogShot(t, design.catalog, Object.keys(design.catalog.shots)[0], "mobile"))),
         h("span", { class: "design-cta" }, h("b", {}, waiting ? "Review the design" : "Open the design"),
           h("small", {}, "See it as it will look on mobile, iPad and web"), icon("eye"))) : null,
       designHistory(design).length > 1 ? h("details", { class: "design-spec", open: true }, h("summary", {}, "Timeline"), designTimeline(design, { compact: true })) : null,
-      h("details", { class: "design-spec", open: !design.mockup }, h("summary", {}, "Spec"),
+      h("details", { class: "design-spec", open: !design.mockup && !design.catalog?.shots }, h("summary", {}, "Spec"),
         h("div", { class: "md design-text" }, design.text ? design.text.split(/\n{2,}/).map((chunk) => h("p", {}, chunk)) : h("p", {}, "No proposal yet."))),
       !ro && t.state === "doing" && ["pending", "failed"].includes(design.status) ? h("div", { class: "row-end" },
         h("button", { onclick: () => askDesignChanges(t) }, icon("edit"), design.status === "failed" ? "Try again" : "Ask for changes"),
