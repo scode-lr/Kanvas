@@ -169,7 +169,7 @@ Factory can open your boards on your phone, or on another computer, through [Tai
 
 `kanvas serve --tailscale` opens Factory to your phone from the start and prints the QR code in the terminal. Under the QR code are the board's address by the computer's Tailscale name, such as `http://my-computer.tail1234.ts.net:8765/my-project/`, and by its Tailscale IP, in case the name does not resolve. Your other open boards are there too.
 
-Factory listens only on this computer and on its Tailscale address, so your home or café network cannot reach it, and it answers only to this computer's own names. It has no password: anyone on your Tailscale network can open and edit your boards. Opening new boards, and opening Factory to phones, stay with the computer.
+Factory listens only on this computer and on its Tailscale address, so your home or café network cannot reach it, and it answers only to this computer's own names. It has no password: anyone on your Tailscale network can open and edit your boards. Opening new boards, and opening Factory to phones, stay with the computer. So do the agents' help in the dialogs, the chat, releases, connectors and Telegram, unless you reach a Factory on a server through `tailscale serve` as its owner: set `KANVAS_OWNER_LOGINS` to your Tailscale login (comma-separated for several) and `KANVAS_TRUSTED_PROXIES` to the address `tailscale serve` reaches Factory from (in Docker, the network's gateway, such as `172.18.0.1`; loopback is always trusted). A request that comes from a trusted proxy with a `Tailscale-User-Login` header naming an owner then counts as the owner's.
 
 ### If the phone cannot connect
 

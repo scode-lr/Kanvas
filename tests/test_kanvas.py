@@ -5443,6 +5443,31 @@ class ServerTests(TempBoard):
         status, _, body = self.request("GET", self.api, headers={"If-None-Match": headers["ETag"]})
         self.assertEqual((status, body), (304, b""))
 
+    def assist_status(self, headers):
+        body = json.dumps({"kind": "nonsense"}).encode("utf-8")
+        return self.request("POST", f"/{self.name}/api/assist", body, {"Content-Type": "application/json", **headers})[0]
+
+    def test_the_owner_reaches_the_agents_through_tailscale_serve_and_nobody_else_does(self):
+        proxied = {"X-Forwarded-For": "100.101.102.103", "X-Forwarded-Host": "kanvas.tail0.ts.net"}
+        owner = {**proxied, "Tailscale-User-Login": "Owner@Example.com"}
+        # Through a proxy, without a configured owner: refused, as before.
+        self.assertEqual(self.assist_status(owner), 403)
+        with mock.patch.dict(os.environ, {"KANVAS_OWNER_LOGINS": "owner@example.com, other@example.com"}):
+            # 400: the owner got past the guard to the request's own check.
+            self.assertEqual(self.assist_status(owner), 400)
+            self.assertEqual(self.assist_status({**proxied, "Tailscale-User-Login": "stranger@example.com"}), 403)
+            self.assertEqual(self.assist_status(proxied), 403)
+        # From the Docker gateway, the header counts only when that address is a trusted proxy.
+        handler = object.__new__(kanvas.BoardHandler)
+        handler.headers = {"Tailscale-User-Login": "owner@example.com"}
+        handler.client_address = ("172.18.0.1", 5000)
+        with mock.patch.dict(os.environ, {"KANVAS_OWNER_LOGINS": "owner@example.com"}):
+            self.assertFalse(handler._tailscale_owner())
+            with mock.patch.dict(os.environ, {"KANVAS_TRUSTED_PROXIES": "172.18.0.0/16"}):
+                self.assertTrue(handler._tailscale_owner())
+            with mock.patch.dict(os.environ, {"KANVAS_TRUSTED_PROXIES": "10.0.0.1, bad-value"}):
+                self.assertFalse(handler._tailscale_owner())
+
     def test_serves_the_live_log_of_a_task(self):
         repo = os.path.join(self.dir, "front")
         os.makedirs(repo)
