@@ -3886,13 +3886,13 @@ class AutomationTests(TempBoard):
         board["automation"]["agents"] = {"designer": {"mcp_config": ".mcp.figma.json", "allowed_tools": ["Read", "mcp__figma__use_figma"]}}
         return board
 
-    def fake_catalog_designer(self, worktree, write=True, register=True):
+    def fake_catalog_designer(self, worktree, write=True, register=True, content="export class Dv02DesignComponent {}\n"):
         def fake_run(command, **kwargs):
             self.design_call = {"command": command, "prompt": kwargs["input"], "cwd": kwargs["cwd"]}
             tasks = os.path.join(worktree, "src", "app", "design", "tasks")
             if write:
                 with open(os.path.join(tasks, "dv-02.design.ts"), "w", encoding="utf-8") as f:
-                    f.write("export class Dv02DesignComponent {}\n")
+                    f.write(content)
             if register:
                 with open(os.path.join(tasks, "designs.ts"), "a", encoding="utf-8") as f:
                     f.write("TASK_DESIGNS.push({ id: 'dv-02', title: 'Teams', states: ['ready', 'empty', 'loading'], load: () => import('./dv-02.design') });\n")
@@ -3955,6 +3955,25 @@ class AutomationTests(TempBoard):
         log = subprocess.run(["git", "-C", worktree, "log", "-1", "--format=%an %s"], capture_output=True, text=True).stdout.strip()
         self.assertEqual(log, "Factory design(DV-02): proposal v1")
         self.assertEqual(design["history"][-1]["catalog"], catalog)
+
+    def test_a_design_with_its_own_styles_is_pointed_out_to_the_human(self):
+        repo, worktree = self.catalog_front()
+        write_board(self.path, self.catalog_board(repo))
+        styled = "@Component({ template: `<div class=\"x\"></div>`, styles: [`.x { gap: 3px; }`] })\nexport class Dv02DesignComponent {}\n"
+        with self.fake_catalog_designer(worktree, content=styled), \
+             mock.patch.object(kanvas, "prepare_automation_worktrees", return_value=self.worktree_of(repo, worktree)), \
+             mock.patch.object(kanvas, "render_design", return_value={"ready": {"mobile": "m.png"}}):
+            status, _ = kanvas.run_design(self.path, "DV-02")
+        self.assertEqual(status, "pending")
+        text = self.get("DV-02")["work"]["design"]["text"]
+        self.assertIn("This design has its own styles (`src/app/design/tasks/dv-02.design.ts`)", text)
+        self.assertIn("Zero SCSS to start with: no `styles` or `styleUrl`", self.design_call["prompt"])
+        self.assertEqual(kanvas.design_styles(worktree, "src/app/design/tasks", "DV-03"), [])
+        with open(os.path.join(worktree, "src", "app", "design", "tasks", "dv-02.design.ts"), "w", encoding="utf-8") as f:
+            f.write("@Component({ template: `<div class=\"form-stack\"></div>` })\nexport class Dv02DesignComponent {}\n")
+        self.assertEqual(kanvas.design_styles(worktree, "src/app/design/tasks", "DV-02"), [])
+        open(os.path.join(worktree, "src", "app", "design", "tasks", "dv-02.design.scss"), "w").close()
+        self.assertEqual(kanvas.design_styles(worktree, "src/app/design/tasks", "DV-02"), ["src/app/design/tasks/dv-02.design.scss"])
 
     def test_what_the_designer_changes_outside_the_catalog_is_discarded(self):
         repo, worktree = self.catalog_front()
