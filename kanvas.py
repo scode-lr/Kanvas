@@ -1429,7 +1429,27 @@ def brain_prompt(brain, knowledge=True):
     return text
 
 
-def automation_prompt(board, task, config, worktrees, round_no=1, feedback="", brain=None, knowledge=True):
+FIGMA_LINK = re.compile(r"https://(?:www\.)?figma\.com/(?:design|file)/[^\s)\]>`'\"]+")
+
+
+def figma_prompt(approved, config):
+    """What the implementer is told when the approved design is drawn in Figma and its role can read Figma: Figma is the
+    reference, read once per frame, rebuilt with the app's own components, and compared with what was built."""
+    links = list(dict.fromkeys(x.rstrip(".,;:") for x in FIGMA_LINK.findall(str(approved.get("text") or ""))))
+    if not links and config["design"].get("figma"):
+        links = [config["design"]["figma"]]
+    if not links:
+        return ""
+    return ("\nThe approved design is drawn in Figma, and Figma is the reference: where the text or the mockup differ from it, "
+            "Figma wins (the mockup is only a sketch). Figma: " + ", ".join(links) + "\n"
+            "Before you build, call create_session with the file key, then for each frame of this design call "
+            "get_design_context once (with the node-id of the link or of the frame) and get_screenshot when you need to see "
+            "it, and get_variable_defs for its colors, spacing and type. Read only the frames of this design, not the rest of "
+            "the file. get_design_context returns reference code: rebuild it with the application's own shared components, "
+            "classes and tokens, never paste it.\n")
+
+
+def automation_prompt(board, task, config, worktrees, round_no=1, feedback="", brain=None, knowledge=True, figma=False):
     repos = "\n".join(f"- {x['id']} ({x['name']}): {x['worktree']} on {x['branch']}" for x in worktrees)
     definition = task.get("definition") or {}
     work = task.get("work") or {}
@@ -1439,11 +1459,14 @@ def automation_prompt(board, task, config, worktrees, round_no=1, feedback="", b
               + (f"\nThe approved mockup (the exact look the human accepted, to be rebuilt with the application's own "
                  f"components and styles, not pasted):\n```html\n{approved['mockup']}\n```\n" if approved.get("mockup") else "")
               if approved.get("status") == DESIGN_APPROVED and approved.get("text") else "")
+    in_figma = figma_prompt(approved, config) if design and figma else ""
     if design:
-        design += (f"\nWhen the UI is built, look at the real result: run `kanvas --board \"{config['board']}\" shots <the html file, or the URL "
+        design += in_figma + (
+                   f"\nWhen the UI is built, look at the real result: run `kanvas --board \"{config['board']}\" shots <the html file, or the URL "
                    f"of the app you started> --task {task['id']}`. It saves screenshots at phone, iPad and desktop size as this task's "
-                   f"evidence, where the human compares them with the design. Open them with Read, compare them with the mockup and fix "
-                   f"what differs before you finish. Stop any server you started.\n")
+                   f"evidence, where the human compares them with the design. Open them with Read, compare them with "
+                   + ("get_screenshot of the same Figma frames" if in_figma else "the mockup")
+                   + f" and fix what differs before you finish. Stop any server you started.\n")
     followup = ""
     if round_no > 1:
         followup = (f"\nThis is round {round_no}: your earlier work was reviewed and sent back. The branches already hold "
@@ -3127,7 +3150,9 @@ def run_automation(path, task_id):
         log = run_log_path(config, task_id, round_no)
         update_automation(path, task_id, "running", started=now_iso(), log=log, executor="claude", agent=role_name,
                           worktrees=[{k: x[k] for k in ("id", "path", "worktree", "branch", "commit")} for x in worktrees])
-        prompt = automation_prompt(board, task, config, worktrees, round_no, feedback, brain=brain, knowledge=not curating)
+        reads_figma = any(str(t).startswith("mcp__figma__") for t in (role or {}).get("allowed_tools") or [])
+        prompt = automation_prompt(board, task, config, worktrees, round_no, feedback, brain=brain, knowledge=not curating,
+                                   figma=reads_figma)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         clear_stop(path, task_id)
         with open(log, "w", encoding="utf-8", newline="\n") as output:
