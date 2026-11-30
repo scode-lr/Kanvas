@@ -1487,6 +1487,30 @@ class AutomationTests(TempBoard):
         with self.assertRaises(kanvas.KanvasError):
             kanvas.automation_config(board, self.path)
 
+    def test_an_implementer_that_reads_figma_builds_from_the_figma_frames(self):
+        repo = os.path.join(self.dir, "front")
+        os.makedirs(repo)
+        board = self.automated_board(repo)
+        board["automation"]["design"] = {"figma": "https://www.figma.com/design/FILEKEY/App"}
+        task = kanvas.find_task(board, "DV-02")
+        link = "https://www.figma.com/design/FILEKEY/App?node-id=12-34"
+        task["work"]["design"] = {"status": "approved", "text": f"Filters in a sheet. Drawn on page DV-02: {link}.",
+                                  "mockup": "<div>sketch</div>"}
+        config = kanvas.automation_config(board, self.path)
+        prompt = kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo), figma=True)
+        self.assertIn("Figma is the reference", prompt)
+        self.assertIn(link, prompt)
+        self.assertNotIn(link + ".", prompt.split("Figma: ")[1].split("\n")[0])
+        self.assertIn("get_design_context once", prompt)
+        self.assertIn("get_screenshot of the same Figma frames", prompt)
+        self.assertIn("<div>sketch</div>", prompt)
+        # Without a link in the design, the board's file is named; without Figma tools, nothing changes.
+        task["work"]["design"]["text"] = "Filters in a sheet."
+        self.assertIn("https://www.figma.com/design/FILEKEY/App", kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo), figma=True))
+        plain = kanvas.automation_prompt(board, task, config, self.fake_worktrees(repo))
+        self.assertNotIn("Figma is the reference", plain)
+        self.assertIn("compare them with the mockup", plain)
+
     def test_prompt_tells_the_agent_not_to_push_or_open_pull_requests(self):
         repo = os.path.join(self.dir, "front")
         os.makedirs(repo)
