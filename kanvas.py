@@ -3434,7 +3434,7 @@ Technical plan: {_clip(work.get('plan'), 3000) or '(not supplied)'}
 First read the front's CLAUDE.md (sections "Shared SCSS" and "Design catalog"), `{os.path.dirname(folder)}` (the catalog: its components page shows the shared pieces with their inputs), `{folder}/{catalog['registry']}` and `{folder}/example.design.ts` (how a design is written), and one or two existing screens that resemble this one.
 
 Then:
-1. Write `{folder}/{slug}.design.ts`: a standalone component `{catalog_class(task['id'])}` that draws the screen of this task with believable sample data. Only the app's shared components and classes (buttons `btn-*`, `app-*` components, form and card classes, tokens): no new colours, fonts, sizes or look-alike classes; local styles only for layout. No services, no HTTP, no router calls. It takes `readonly state = input<DesignState>('ready')` and shows each state the screen has (`ready`, `empty`, `loading`, and `error` only if a shared error state exists). Mobile first: it is screenshotted at 390, 820 and 1280 px and must adapt with the app's own breakpoints and shared classes.
+1. Write `{folder}/{slug}.design.ts`: a standalone component `{catalog_class(task['id'])}` that draws the screen of this task with believable sample data. Only the app's shared components and classes (buttons `btn-*`, `app-*` components, form and card classes, tokens): no new colours, fonts, sizes or look-alike classes. Zero SCSS to start with: no `styles` or `styleUrl`; space and lay out with the shared classes too (`.list-stack` for a run of cards or rows, `.form-stack` for fields, `.grid-auto-fill`, `.grid-*-col`, `.section-header`, `.card`). Only when nothing shared can do it, write the minimum and say why under Open questions. No services, no HTTP, no router calls. It takes `readonly state = input<DesignState>('ready')` and shows each state the screen has (`ready`, `empty`, `loading`, and `error` only if a shared error state exists). Mobile first: it is screenshotted at 390, 820 and 1280 px and must adapt with the app's own breakpoints and shared classes.
 2. Register it in `{folder}/{catalog['registry']}`: an entry with id `'{slug}'`, a title, the states it shows and its `load`.
 3. Change nothing else. If the screen needs a shared component or style that does not exist, design with what exists and say so under Open questions.
 Do not run builds, tests or git: Factory builds the catalog, screenshots each state for the human and commits your design.
@@ -3479,6 +3479,29 @@ def discard_outside(worktree, folder):
         else:
             _git(worktree, "checkout", "--", name)
     return stray
+
+
+def design_styles(worktree, folder, task_id):
+    """What of the task's design brings styles of its own (a `styles` or `styleUrl` in its design file, or a stylesheet
+    named after it), for the human to see: a design starts with zero SCSS and uses the app's shared classes."""
+    slug = catalog_slug(task_id)
+    found = []
+    try:
+        names = sorted(os.listdir(os.path.join(worktree, *folder.split("/"))))
+    except OSError:
+        return found
+    for name in names:
+        rel = f"{folder}/{name}"
+        if name.startswith(slug + ".") and name.endswith((".scss", ".css")):
+            found.append(rel)
+        elif name == f"{slug}.design.ts":
+            try:
+                with open(os.path.join(worktree, *rel.split("/")), encoding="utf-8") as f:
+                    if re.search(r"\b(styles|styleUrls?)\s*:", f.read()):
+                        found.append(rel)
+            except OSError:
+                pass
+    return found
 
 
 def commit_design(worktree, catalog, task_id, round_no):
@@ -3597,6 +3620,10 @@ def run_catalog_design(path, config, task, role, before):
     if stray:
         text += ("\n\n*Factory discarded what the designer changed outside the design catalog: "
                  + ", ".join(f"`{x}`" for x in stray[:10]) + ".*")
+    own = design_styles(front["worktree"], catalog["folder"], task_id)
+    if own:
+        text += ("\n\n*This design has its own styles (" + ", ".join(f"`{x}`" for x in own[:10])
+                 + "). A design starts with zero SCSS and uses the app's shared classes: check that the reason is under Open questions.*")
     commit = commit_design(front["worktree"], catalog, task_id, round_no)
     evidence = evidence_folder(evidence_root(path), task_id)
     if not evidence:
