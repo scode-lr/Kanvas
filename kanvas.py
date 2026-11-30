@@ -7796,20 +7796,48 @@ class BoardHandler(BaseHTTPRequestHandler):
         forwarded = any(self.headers.get(h) for h in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host"))
         return loopback and not forwarded and self._host_name() in LOCAL_NAMES
 
+    def _tailscale_owner(self):
+        """Whether the request is the owner's, coming through `tailscale serve` on this machine: it reached Factory from a
+        trusted proxy (`KANVAS_TRUSTED_PROXIES`, IPs or networks; loopback always) and Tailscale says it comes from one of
+        `KANVAS_OWNER_LOGINS`. `tailscale serve` sets the Tailscale-User-Login header from the tailnet identity of the
+        device, and a client cannot set it for itself through serve. Without KANVAS_OWNER_LOGINS nobody is trusted."""
+        logins = {x.strip().lower() for x in os.environ.get("KANVAS_OWNER_LOGINS", "").split(",") if x.strip()}
+        login = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+        if not logins or not login or login not in logins:
+            return False
+        try:
+            client = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        if client.is_loopback:
+            return True
+        for item in os.environ.get("KANVAS_TRUSTED_PROXIES", "").split(","):
+            try:
+                if item.strip() and client in ipaddress.ip_network(item.strip(), strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _is_owner(self):
+        """Whether the request may do what only the owner does (the agents' help, the chat, releases, connectors,
+        Telegram, opening boards): it comes from this computer, or from the owner through `tailscale serve`."""
+        return self._from_this_computer() or self._tailscale_owner()
+
     def _inbox_allowed(self):
         """The inbox costs tokens and opens ideas on the board, so it answers this computer and the phones that were paired
         with a token of their own, not every device that can reach Factory."""
-        return self._from_this_computer() or inbox_token_ok(self.headers.get("X-Kanvas-Token"))
+        return self._is_owner() or inbox_token_ok(self.headers.get("X-Kanvas-Token"))
 
     def _may_manage(self):
         """Whether the request may open boards and open or close Factory to phones, which stay with
         the computer: only the main server does that, and only for this computer."""
-        return self.server.opens_boards and self._from_this_computer()
+        return self.server.opens_boards and self._is_owner()
 
     def _board_list(self):
         """The open boards, with where each one lives for this computer only."""
         boards = self.server.board_list()
-        if self._from_this_computer():
+        if self._is_owner():
             return boards
         return [{"name": b["name"], "title": b["title"]} for b in boards]
 
@@ -7868,11 +7896,11 @@ class BoardHandler(BaseHTTPRequestHandler):
         if rest == ["api", "phone"]:
             return self._phone(name)
         if rest == ["connectors"]:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "Connectors are shown only to the computer running Factory")
             return self._send(200, CONNECTORS_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         if rest == ["api", "connectors"]:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "Connectors are shown only to the computer running Factory")
             check = parse_qs(urlparse(self.path).query).get("check", [""])[0] == "1"
             try:
@@ -7939,7 +7967,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(404, "Not found")
             return self._send(200, mockup.encode("utf-8"), "text/html; charset=utf-8", MOCKUP_HEADERS)
         if rest[:2] == ["api", "chats"] and len(rest) in (2, 3):
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "The chat answers only requests from the computer running Factory")
             try:
                 path = self.server.board_path(name)
@@ -7967,7 +7995,7 @@ class BoardHandler(BaseHTTPRequestHandler):
         main = getattr(self.server, "main", self.server)
         if telegram_config().get("token") and getattr(main, "opens_boards", False) and not getattr(main, "telegram", None):
             problems.append("the Telegram bot is connected but not running")
-        if not self._from_this_computer():
+        if not self._is_owner():
             # Paths stay with this computer; the rest says nothing a viewer of the board cannot see.
             for b in boards:
                 b.pop("backup", None)
@@ -8089,7 +8117,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(400, str(e) or "Expected a JSON object")
             return self._error(404, "Not found")
         if parts[1:] == ["api", "assist"] and self.server.board_path(parts[0]) is not None:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "The agents answer only requests from the computer running Factory")
             text = self._read_json()
             if text is None:
@@ -8105,7 +8133,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(400, str(e) or "Expected a JSON object")
             return self._send(202, json.dumps({"job": job["id"]}).encode("utf-8"))
         if parts[1:] == ["api", "chat"] and self.server.board_path(parts[0]) is not None:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "The chat answers only requests from the computer running Factory")
             text = self._read_json()
             if text is None:
@@ -8120,7 +8148,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(400, str(e) or "Expected a JSON object")
             return self._send(202, json.dumps({"job": job["id"], "chat": job["chat"]}).encode("utf-8"))
         if parts[1:] == ["api", "chats"] and self.server.board_path(parts[0]) is not None:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "The chat answers only requests from the computer running Factory")
             text = self._read_json()
             if text is None:
@@ -8131,7 +8159,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(400, str(e) or "Expected a JSON object")
             return self._send(200, json.dumps(result, ensure_ascii=False).encode("utf-8"))
         if parts[1:] == ["api", "connectors"] and self.server.board_path(parts[0]) is not None:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "Connectors change only from the computer running Factory")
             text = self._read_json()
             if text is None:
@@ -8150,7 +8178,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                 return self._error(400, str(e) or "Expected a JSON object")
             return self._send(200, json.dumps(result, ensure_ascii=False).encode("utf-8"))
         if parts[1:] == ["api", "release"] and self.server.board_path(parts[0]) is not None:
-            if not self._from_this_computer():
+            if not self._is_owner():
                 return self._error(403, "Releases run only from the computer running Factory")
             text = self._read_json()
             if text is None:
@@ -8245,7 +8273,7 @@ class BoardHandler(BaseHTTPRequestHandler):
                         print(f"[{time.strftime('%H:%M:%S')}] saved {parts[0]} from the browser", flush=True)
         except (KanvasError, OSError) as e:
             # The reason names the board's folder or its lock file.
-            return self._error(503, str(e) if self._from_this_computer() else "The computer running Factory could not save the board")
+            return self._error(503, str(e) if self._is_owner() else "The computer running Factory could not save the board")
         self._send(200, data, headers={"ETag": etag_of(data)})
 
 
