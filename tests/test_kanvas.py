@@ -3941,6 +3941,7 @@ class AutomationTests(TempBoard):
         self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep,Edit,Write")
         self.assertNotIn("--mcp-config", command)
         self.assertIn("Bash", command[command.index("--disallowedTools") + 1:])
+        self.assertNotIn("--agent", command)
         prompt = self.design_call["prompt"]
         for text in ("src/app/design/tasks/dv-02.design.ts", "Dv02DesignComponent", "designs.ts", "No HTML mockup"):
             self.assertIn(text, prompt)

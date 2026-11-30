@@ -3545,7 +3545,10 @@ def run_catalog_design(path, config, task, role, before):
     previous = before.get("text") if before.get("status") == DESIGN_CHANGES else ""
     prompt = catalog_design_prompt(task, config, catalog, front["worktree"], previous, before.get("feedback") or "")
     role = {**role, "allowed_tools": list(CATALOG_TOOLS), "disallowed_tools": list(CLAUDE_DISALLOWED_TOOLS) + ["Bash"]}
+    # The catalog prompt is the whole brief: a project agent written for another way of designing (Figma, no code) would
+    # contradict it.
     role.pop("mcp_config", None)
+    role.pop("agent", None)
     log = os.path.join(config["runs"], f"{automation_slug(task_id)}-design.jsonl")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     clear_stop(path, task_id)
