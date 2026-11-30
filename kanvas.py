@@ -3458,6 +3458,29 @@ def catalog_states(worktree, catalog, task_id):
     return states or ["ready"]
 
 
+def discard_outside(worktree, folder):
+    """Undoes what a design run changed outside the design folder (the designer may only write its design), and returns
+    those paths. Ignored files, such as node_modules, are left alone."""
+    stray = []
+    status = subprocess.run(["git", "-C", worktree, "status", "--porcelain", "--untracked-files=all"], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    if status.returncode:
+        raise KanvasError(status.stderr.strip() or "git status failed in the design worktree")
+    for line in status.stdout.splitlines():
+        name = line[3:].strip().strip('"')
+        if " -> " in name:
+            name = name.split(" -> ", 1)[1]
+        if not name or name.replace("\\", "/").startswith(folder.rstrip("/") + "/"):
+            continue
+        stray.append(name)
+        if line.startswith("??"):
+            target = os.path.join(worktree, *name.split("/"))
+            shutil.rmtree(target, ignore_errors=True) if os.path.isdir(target) else os.remove(target)
+        else:
+            _git(worktree, "checkout", "--", name)
+    return stray
+
+
 def commit_design(worktree, catalog, task_id, round_no):
     """Commits the design files of the task on its branch, as Factory. Returns the commit, or "" when nothing changed."""
     _git(worktree, "add", "--", catalog["folder"])
@@ -3570,6 +3593,10 @@ def run_catalog_design(path, config, task, role, before):
     states = catalog_states(front["worktree"], catalog, task_id)
     if states is None:
         raise KanvasError(f"the design is not registered in {catalog['folder']}/{catalog['registry']} with id '{catalog_slug(task_id)}'")
+    stray = discard_outside(front["worktree"], catalog["folder"])
+    if stray:
+        text += ("\n\n*Factory discarded what the designer changed outside the design catalog: "
+                 + ", ".join(f"`{x}`" for x in stray[:10]) + ".*")
     commit = commit_design(front["worktree"], catalog, task_id, round_no)
     evidence = evidence_folder(evidence_root(path), task_id)
     if not evidence:

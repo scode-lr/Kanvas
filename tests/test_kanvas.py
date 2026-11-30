@@ -3956,6 +3956,35 @@ class AutomationTests(TempBoard):
         self.assertEqual(log, "Factory design(DV-02): proposal v1")
         self.assertEqual(design["history"][-1]["catalog"], catalog)
 
+    def test_what_the_designer_changes_outside_the_catalog_is_discarded(self):
+        repo, worktree = self.catalog_front()
+        write_board(self.path, self.catalog_board(repo))
+        with open(os.path.join(worktree, "README.md"), "w", encoding="utf-8") as f:
+            f.write("tracked\n")
+        subprocess.run(["git", "-C", worktree, "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", worktree, "-c", "user.name=T", "-c", "user.email=t@e.x", "commit", "-q", "-m", "readme"], check=True, capture_output=True)
+
+        def stray_designer(command, **kwargs):
+            with open(os.path.join(worktree, "README.md"), "w", encoding="utf-8") as f:
+                f.write("changed by the designer\n")
+            os.makedirs(os.path.join(worktree, "src", "app", "pages"), exist_ok=True)
+            with open(os.path.join(worktree, "src", "app", "pages", "x.ts"), "w", encoding="utf-8") as f:
+                f.write("x\n")
+            return original(command, **kwargs)
+        with self.fake_catalog_designer(worktree):
+            original = kanvas.agent_run
+            with mock.patch.object(kanvas, "agent_run", side_effect=stray_designer), \
+                 mock.patch.object(kanvas, "prepare_automation_worktrees", return_value=self.worktree_of(repo, worktree)), \
+                 mock.patch.object(kanvas, "render_design", return_value={"ready": {"mobile": "m.png"}}):
+                status, _ = kanvas.run_design(self.path, "DV-02")
+        self.assertEqual(status, "pending")
+        with open(os.path.join(worktree, "README.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "tracked\n")
+        self.assertFalse(os.path.exists(os.path.join(worktree, "src", "app", "pages", "x.ts")))
+        self.assertIn("discarded what the designer changed outside", self.get("DV-02")["work"]["design"]["text"])
+        changed = subprocess.run(["git", "-C", worktree, "show", "--name-only", "--format=", "HEAD"], capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(changed), ["src/app/design/tasks/designs.ts", "src/app/design/tasks/dv-02.design.ts"])
+
     def test_a_design_that_is_missing_or_not_registered_fails_with_the_reason(self):
         for write, register, reason in ((False, True, "did not write"), (True, False, "is not registered")):
             with self.subTest(reason=reason):
