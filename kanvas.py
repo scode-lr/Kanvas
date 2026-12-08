@@ -4338,6 +4338,49 @@ def cmd_finish(args):
     print(f"Finished {t['id']} (doing -> review). It now needs an independent agent review and manual review.")
 
 
+def cmd_submit(args):
+    path = board_path(args)
+    summary = read_input(args.message, args.stdin, args.file, "summary")
+    if not summary:
+        raise KanvasError("submit needs a summary of what was built and how it was checked")
+    draft = None
+    if args.definition:
+        try:
+            with open(args.definition, encoding="utf-8-sig") as f:
+                draft = json.load(f)
+        except (OSError, ValueError) as e:
+            raise KanvasError(f"Cannot read the definition {args.definition}: {e}")
+        if not isinstance(draft, dict):
+            raise KanvasError("The definition must be a JSON object")
+
+    def op(board):
+        tasks = task_map(board)
+        t = find_task(board, args.id)
+        if t["state"] not in ("proposed", "todo"):
+            raise KanvasError(f"{t['id']} is {view_state(t, tasks)}; submit takes only proposed or to-do tasks that are already built")
+        waiting = [d for d in unmet_deps(t, tasks) if (tasks.get(d.upper()) or {}).get("state") != "review"]
+        if waiting:
+            raise KanvasError(f"{t['id']} depends on {', '.join(waiting)}, which are not built yet")
+        who = actor(args)
+        definition = t.get("definition") if isinstance(t.get("definition"), dict) else {}
+        if not definition.get("approved"):
+            missing = [k for k in ("outcome", "acceptance", "repositories") if not (draft or {}).get(k)]
+            if missing:
+                raise KanvasError(f"{t['id']} has no approved product definition; pass --definition with {', '.join(missing)}")
+            definition = {k: draft[k] for k in ("outcome", "needs", "acceptance", "non_goals", "priority", "repositories") if k in draft}
+            t["definition"] = {**definition, "approved": True, "by": who, "at": now_iso(), "via": "submit, delegated by the owner"}
+        t["work"] = {"by": who, "at": now_iso(), "plan": summary}
+        if t["definition"].get("repositories"):
+            t["work"]["repositories"] = list(t["definition"]["repositories"])
+        t["state"] = "review"
+        t["review"] = {"agent": {"status": "pending"}, "manual": {"status": "pending"}}
+        add_note(t, summary, who)
+        return t
+
+    t = mutate(path, op)
+    print(f"Submitted {t['id']} (-> review). It now needs an independent agent review and manual review.")
+
+
 def cmd_agent_review(args):
     path = board_path(args)
     summary = read_input(args.message, args.stdin, args.file, "review summary")
@@ -9035,6 +9078,11 @@ def build_parser():
     p = add("finish", cmd_finish, "hand a task over for independent agent and manual review (doing -> review); needs a summary")
     p.add_argument("id")
     p.add_argument("-m", "--message", help="summary of what you did")
+    text_sources(p, "summary")
+    p = add("submit", cmd_submit, "hand over work already built outside Factory for review, with its product definition (proposed/todo -> review)")
+    p.add_argument("id")
+    p.add_argument("--definition", metavar="PATH", help="JSON with outcome, acceptance, repositories (needed without an approved definition)")
+    p.add_argument("-m", "--message", help="summary of what was built and how it was checked")
     text_sources(p, "summary")
     p = add("agent-review", cmd_agent_review, "independently approve a reviewed task or request changes")
     p.add_argument("id")

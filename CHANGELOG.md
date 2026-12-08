@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- Add `kanvas submit`: work already built in a session, outside Factory, goes from Proposed or To do straight to Review with its product definition (`--definition`) and a summary; the definition records who wrote it, dependencies must be built, and both review gates stay open
 - Catalog designs start with zero SCSS: the designer is told to use only the app's shared classes, and Factory points out in the design a design file that brings its own styles
 - Design in the app's own catalog: with `automation.design.catalog` the designer writes the task's design as code in the front's design catalog, on the task's branch, Factory commits it, serves the catalog, screenshots each state at phone, iPad and desktop size and the design studio shows them per state; the implementer builds from that code. Screenshots (`kanvas shots` too) use the project's Playwright when it has one, so phone screenshots are really laid out at 390 px
 - Build front tasks from the Figma design: when the approved design is drawn in Figma and the implementer's role can read Figma, its prompt makes Figma the reference (the mockup is a sketch), names the frames' links, has it read each frame once with `get_design_context`, `get_screenshot` and `get_variable_defs` and rebuild it with the app's own components, and compare the built screens with the same frames

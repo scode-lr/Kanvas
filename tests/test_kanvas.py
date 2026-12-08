@@ -4725,6 +4725,31 @@ class AutomationTests(TempBoard):
         self.assertIn("GitHub CLI", str(caught.exception))
 
 
+class SubmitTests(TempBoard):
+    def definition(self, **fields):
+        path = os.path.join(self.dir, "definition.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(fields, f)
+        return path
+
+    def test_built_work_goes_to_review_with_both_gates_open(self):
+        path = self.definition(outcome="Built", acceptance="- It works", repositories=["front"])
+        self.run_cli("submit", "DV-04", "--as", "claude", "--definition", path, "-m", "Built; tests pass")
+        t = self.get("DV-04")
+        self.assertEqual(t["state"], "review")
+        self.assertEqual(t["definition"]["by"], "claude")
+        self.assertEqual(t["work"]["repositories"], ["front"])
+        self.assertEqual(t["review"], {"agent": {"status": "pending"}, "manual": {"status": "pending"}})
+
+    def test_it_needs_a_definition_a_summary_and_built_dependencies(self):
+        self.assertIn("--definition", self.fails("submit", "DV-04", "-m", "Built"))
+        self.assertIn("needs a summary", self.fails("submit", "DV-02"))
+        self.assertIn("not built yet", self.fails("submit", "DV-03", "-m", "Built"))
+        self.run_cli("submit", "DV-02", "-m", "Built")
+        self.run_cli("submit", "DV-03", "-m", "Built")
+        self.assertIn("only proposed or to-do", self.fails("submit", "DV-03", "-m", "again"))
+
+
 class QuestionTests(TempBoard):
     def test_ask_shows_the_wait_until_the_next_note(self):
         self.run_cli("start", "DV-02", "--as", "claude", "-m", "Plan")
