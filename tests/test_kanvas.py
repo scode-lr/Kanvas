@@ -3596,6 +3596,144 @@ class AutomationTests(TempBoard):
             dispatcher._start_due_jobs(self.path, config)
         run.assert_not_called()
 
+    # --- The tasks mirror: the board in a folder of the brain, to read anywhere and to rebuild Factory from ---
+
+    def mirror_config(self, **mirror):
+        brain, publish = self.brain_remote()
+        config = self.brain_config(brain, tasks_mirror=mirror or True)
+        other = os.path.join(self.dir, "brain-other")
+
+        def merge(text):
+            """Someone else's change to the base, pushed after taking what is there (the mirror included)."""
+            subprocess.run(["git", "-C", other, "pull", "-q", "--rebase", "origin", "main"], check=True, capture_output=True)
+            publish(text)
+        return brain, merge, config
+
+    def remote_files(self, brain, branch="main"):
+        git = lambda *a: subprocess.run(["git", "-C", brain, *a], check=True, capture_output=True, text=True, encoding="utf-8").stdout
+        git("fetch", "-q", "origin")
+        names = git("ls-tree", "-r", "--name-only", f"origin/{branch}").split()
+        return names, lambda name: git("show", f"origin/{branch}:{name}")
+
+    def test_the_tasks_mirror_settings_take_one_folder_of_a_repository_with_a_remote_base(self):
+        repos = {"brain": {"base": "origin/main"}, "front": {"base": "origin/dev"}, "local": {"base": "HEAD"}}
+        self.assertIsNone(kanvas.tasks_mirror_settings(None, repos))
+        self.assertIsNone(kanvas.tasks_mirror_settings({"enabled": False}, repos))
+        self.assertEqual(kanvas.tasks_mirror_settings(True, repos),
+                         {"repository": "brain", "folder": "tasks", "remote": "origin", "branch": "main", "every_hours": 1})
+        self.assertEqual(kanvas.tasks_mirror_settings({"repository": "front", "folder": "board", "every_hours": 6}, repos),
+                         {"repository": "front", "folder": "board", "remote": "origin", "branch": "dev", "every_hours": 6})
+        for wrong in ({"folder": "adr"}, {"folder": "modules"}, {"folder": "a/b"}, {"folder": ".."}, {"folder": "-x"},
+                      {"repository": "api"}, {"repository": "local"}, {"every_hours": 0}, "yes"):
+            with self.assertRaises(kanvas.KanvasError, msg=wrong):
+                kanvas.tasks_mirror_settings(wrong, repos)
+
+    def test_the_tasks_mirror_replaces_only_its_folder_on_the_base_and_leaves_every_checkout_alone(self):
+        brain, publish, config = self.mirror_config()
+        head = subprocess.run(["git", "-C", brain, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        record = kanvas.mirror_tasks(self.path, config)
+        self.assertTrue(record["ok"], record)
+        self.assertTrue(record["changed"])
+        self.assertEqual(record["tasks"], 4)
+        names, show = self.remote_files(brain)
+        self.assertEqual(sorted(names), ["README.md", "tasks/DV-01.md", "tasks/DV-02.md", "tasks/DV-03.md", "tasks/DV-04.md",
+                                         "tasks/README.md", "tasks/kanvas.json"])
+        self.assertEqual(show("README.md"), "brain v1\n")
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(show("tasks/kanvas.json"), f.read())
+        readme = show("tasks/README.md")
+        # Moving work first, closed work last; a to-do task waiting on another one is Blocked.
+        self.assertLess(readme.index("## Doing"), readme.index("## Blocked"))
+        self.assertLess(readme.index("## Proposed"), readme.index("## Done"))
+        self.assertIn("| [DV-03](DV-03.md) |", readme.split("## Blocked")[1].split("##")[0])
+        task = show("tasks/DV-03.md")
+        self.assertIn("- State: Blocked", task)
+        self.assertIn("[DV-02](DV-02.md) (Doing)", task)
+        self.assertIn("**Outcome**\n\nTask DV-03", task)
+        self.assertIn("## Construction plan\n\nImplement and test", show("tasks/DV-02.md"))
+        # Nothing changed: nothing is pushed.
+        again = kanvas.mirror_tasks(self.path, config)
+        self.assertEqual((again["ok"], again["changed"], again["commit"]), (True, False, record["commit"]))
+        # Someone merges into the base and a task is removed: the next mirror goes on top, keeps their work and drops the file.
+        publish("brain v2\n")
+        kanvas.mutate(self.path, lambda b: b["tasks"].remove(kanvas.find_task(b, "DV-04")))
+        kanvas.mutate(self.path, lambda b: kanvas.add_note(kanvas.find_task(b, "DV-03"), "Asked the club.", "human"))
+        third = kanvas.mirror_tasks(self.path, config)
+        self.assertTrue(third["changed"], third)
+        names, show = self.remote_files(brain)
+        self.assertEqual(show("README.md"), "brain v2\n")
+        self.assertNotIn("tasks/DV-04.md", names)
+        self.assertIn("Asked the club.", show("tasks/DV-03.md"))
+        log = subprocess.run(["git", "-C", brain, "log", "--format=%an %s", "origin/main"], capture_output=True, text=True).stdout
+        self.assertTrue(log.startswith("Factory Tasks as of"))
+        # The checkout and its branch are untouched, and the agents' copy of the brain has no tasks folder.
+        self.assertEqual(subprocess.run(["git", "-C", brain, "rev-parse", "HEAD"], capture_output=True, text=True).stdout, head)
+        self.assertEqual(subprocess.run(["git", "-C", brain, "status", "--porcelain"], capture_output=True, text=True).stdout, "")
+        snapshot = kanvas.refresh_brain(config)
+        self.assertEqual(snapshot["error"], "")
+        with open(os.path.join(snapshot["path"], "README.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "brain v2\n")
+        self.assertFalse(os.path.exists(os.path.join(snapshot["path"], "tasks")))
+        docs = [p for p, _ in kanvas.docs_files(kanvas.docs_roots(kanvas.load_board(self.path), self.path))]
+        self.assertFalse(any("/tasks/" in p for p in docs), docs)
+        self.assertEqual(kanvas.tasks_mirror_status(config)["last"]["commit"], third["commit"])
+
+    def test_the_tasks_mirror_starts_again_when_someone_pushed_meanwhile(self):
+        brain, publish, config = self.mirror_config()
+        real = kanvas._mirror_commit
+        calls = []
+
+        def racing(*args):
+            if not calls:
+                calls.append(1)
+                publish("merged meanwhile\n")
+                raise kanvas.KanvasError("stale")
+            calls.append(1)
+            return real(*args)
+        with mock.patch.object(kanvas, "_mirror_commit", side_effect=racing):
+            record = kanvas.mirror_tasks(self.path, config)
+        self.assertTrue(record["ok"], record)
+        self.assertEqual(len(calls), 2)
+        names, show = self.remote_files(brain)
+        self.assertEqual(show("README.md"), "merged meanwhile\n")
+        self.assertIn("tasks/kanvas.json", names)
+
+    def test_a_failed_tasks_mirror_is_a_warning_and_the_command_says_why(self):
+        brain, _, config = self.mirror_config(folder="board")
+        _, out, _ = self.run_cli("mirror")
+        self.assertIn("Pushed 4 tasks to brain board/ on origin/main", out)
+        _, out, _ = self.run_cli("mirror")
+        self.assertIn("No changes: 4 tasks", out)
+        self.assertEqual(kanvas.board_health(self.path)["warnings"], [])
+        subprocess.run(["git", "-C", brain, "remote", "set-url", "origin", os.path.join(self.dir, "gone.git")], check=True)
+        code, out, _ = self.run_cli("mirror", check=False)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED", out)
+        health = kanvas.board_health(self.path)
+        self.assertTrue(health["ok"])
+        self.assertIn("the last tasks mirror failed", health["warnings"][0])
+        self.assertTrue(kanvas.tasks_mirror_status(config)["last_ok"]["ok"])
+        board = self.board()
+        board["automation"]["tasks_mirror"] = False
+        write_board(self.path, board)
+        self.assertIn("The tasks mirror is off", self.fails("mirror"))
+
+    def test_the_dispatcher_writes_the_tasks_mirror_when_due_and_it_takes_no_place_among_the_runs(self):
+        _, _, config = self.mirror_config(every_hours=2)
+        dispatcher = object.__new__(kanvas.AutomationDispatcher)
+        dispatcher.lock, dispatcher.active = threading.Lock(), set()
+        done = threading.Event()
+        with mock.patch.object(kanvas, "mirror_tasks", side_effect=lambda *a: done.set()) as mirror:
+            dispatcher._start_due_tasks_mirror(self.path, config)
+            self.assertTrue(done.wait(2))
+        self.assertEqual(mirror.call_count, 1)
+        kanvas.mirror_tasks(self.path, config)  # written just now: not due for two hours
+        with mock.patch.object(kanvas, "mirror_tasks") as mirror:
+            dispatcher._start_due_tasks_mirror(self.path, config)
+        mirror.assert_not_called()
+        dispatcher.active = {("mirror", "x")}
+        self.assertFalse(dispatcher._at_capacity(dict(config, max_parallel=1)))
+
     def test_the_bot_alerts_the_owner_once_when_health_turns_bad(self):
         self.inbox_board()
         board = self.board()

@@ -812,6 +812,7 @@ def automation_config(board, path):
         "jobs": job_settings(config.get("jobs")),
         "sandbox": sandbox_settings(config.get("sandbox")),
         "backup": backup_settings(config.get("backup"), root),
+        "tasks_mirror": tasks_mirror_settings(config.get("tasks_mirror"), repositories),
         "brain_gate": _flag(config.get("brain_gate"), False, "automation.brain_gate"),
         "explain_failures": _flag(config.get("explain_failures"), False, "automation.explain_failures"),
         "design": design_settings(config.get("design")),
@@ -946,6 +947,38 @@ def backup_settings(value, root):
         raise KanvasError("automation.backup.folder must be a folder")
     return {"at": at, "folder": os.path.abspath(os.path.join(root, folder)),
             "keep": _positive_int(value.get("keep"), BACKUP_KEEP, "automation.backup.keep")}
+
+
+# Folders the curator writes in the brain: the mirror never takes one of them.
+MIRROR_RESERVED = ("modules", "adr", "ops", "design")
+
+
+def tasks_mirror_settings(value, repositories):
+    """`automation.tasks_mirror`: every task as Markdown, with an index and the board itself, in a folder of one of the
+    board's repositories, pushed to its base branch, so the owner can read the state of the project anywhere (GitHub, the
+    phone) and rebuild Factory from it. `true`, or an object with `repository` (default `brain`), `folder` (default
+    `tasks`) and `every_hours` (default 1). Off by default. Factory hides the folder from the agents' copy of the brain."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise KanvasError("automation.tasks_mirror must be true, false or an object")
+    if not _flag(value.get("enabled"), True, "automation.tasks_mirror.enabled"):
+        return None
+    repository = str(value.get("repository") or CURATOR_REPOSITORY)
+    if repository not in repositories:
+        raise KanvasError(f"automation.tasks_mirror.repository names {repository}, which is not one of the board's repositories")
+    base = repositories[repository]["base"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+", base):
+        raise KanvasError(f"automation.tasks_mirror needs a repository whose base is a remote branch, such as origin/main, not {base}")
+    folder = str(value.get("folder") or "tasks").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", folder) or folder.lower() in MIRROR_RESERVED:
+        raise KanvasError("automation.tasks_mirror.folder must be one folder name at the top of the repository, not "
+                          + ", ".join(MIRROR_RESERVED))
+    remote, branch = base.split("/", 1)
+    return {"repository": repository, "folder": folder, "remote": remote, "branch": branch,
+            "every_hours": _positive_int(value.get("every_hours"), 1, "automation.tasks_mirror.every_hours")}
 
 
 def backup_members(path, config):
@@ -1087,6 +1120,212 @@ def restore_backup(archive, target):
     return verify_backup(archive, target)
 
 
+# ---------------------------------------------------------------------------
+# The tasks mirror: the board as Markdown in a folder of the brain, for the owner to read anywhere and to rebuild Factory
+# from. Factory writes it with git's plumbing (a temporary index and commit-tree) on top of the base branch as it is on
+# the remote, replacing only that folder, so it never checks out, changes or cleans any working folder.
+
+# What is moving comes first; what is closed, last.
+MIRROR_STATES = ("doing", "review", "develop", "blocked", "todo", "proposed", "done", "production", "discarded")
+MIRROR_LABELS = {"doing": "Doing", "review": "Review", "develop": "Develop", "done": "Done", "production": "Production",
+                 "blocked": "Blocked", "todo": "To do", "proposed": "Proposed", "discarded": "Discarded"}
+MIRROR_DEFINITION = (("outcome", "Outcome"), ("needs", "Needs"), ("acceptance", "Acceptance criteria"),
+                     ("non_goals", "Non-goals"), ("priority", "Priority"))
+MIRROR_AUTHOR = {"GIT_AUTHOR_NAME": "Factory", "GIT_AUTHOR_EMAIL": "factory@localhost",
+                 "GIT_COMMITTER_NAME": "Factory", "GIT_COMMITTER_EMAIL": "factory@localhost"}
+TASKS_MIRROR_LOCK = threading.Lock()
+
+
+def mirror_file_name(task_id):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(task_id)) + ".md"
+
+
+def _cell(text):
+    return str(text or "").replace("|", "\\|").replace("\n", " ").strip()
+
+
+def task_markdown(board, task, tasks):
+    """One task as Markdown: what it is, its definition, plan, run, pull requests, reviews, delivery and every note."""
+    state = view_state(task, tasks)
+    lines = [f"# {task['id']} · {task['title']}", "",
+             f"- State: {MIRROR_LABELS.get(state, state)}",
+             f"- Group: {group_label(board, task.get('group'))}",
+             f"- Proposed by: {task.get('by') or '?'}" + (f", {task['at']}" if task.get("at") else "")]
+    if task.get("deps"):
+        deps = []
+        for dep in task["deps"]:
+            d = tasks.get(dep.upper())
+            deps.append(f"[{d['id']}]({mirror_file_name(d['id'])}) ({MIRROR_LABELS.get(view_state(d, tasks), d['state'])})"
+                        if d else f"{dep} (missing)")
+        lines.append("- Depends on: " + ", ".join(deps))
+    lines += ["", "## Description", "", (task.get("desc") or "").strip() or "(none)"]
+    definition = task.get("definition") if isinstance(task.get("definition"), dict) else {}
+    if definition:
+        lines += ["", "## Product definition"]
+        for key, label in MIRROR_DEFINITION:
+            value = definition.get(key)
+            if not value:
+                continue
+            if isinstance(value, list):
+                text = "\n".join(f"- {str(item).strip()}" for item in value)
+            else:
+                text = str(PRIORITIES.get(value, value) if isinstance(value, str) else value).strip()
+            lines += ["", f"**{label}**", "", text]
+        if definition.get("repositories"):
+            lines += ["", "**Repositories**: " + ", ".join(str(r) for r in definition["repositories"])]
+    work = task.get("work") if isinstance(task.get("work"), dict) else {}
+    if work.get("plan"):
+        lines += ["", "## Construction plan", "", str(work["plan"]).strip()]
+    run = work.get("automation") if isinstance(work.get("automation"), dict) else {}
+    if run:
+        lines += ["", "## Run", "", f"- Status: {run.get('status', 'unknown')}" + (f", round {run['round']}" if run.get("round") else "")]
+        if run.get("summary"):
+            lines += ["", str(run["summary"]).strip()]
+    pulls = [p for p in run.get("pull_requests") or [] if isinstance(p, dict) and p.get("url")]
+    if pulls:
+        lines += ["", "## Pull requests", ""] + [f"- {p.get('name') or 'repository'}: {p['url']}" for p in pulls]
+    if isinstance(task.get("review"), dict):
+        lines += ["", "## Review", ""] + [f"- {gate.title()}: {(task['review'].get(gate) or {}).get('status', 'pending')}"
+                                         for gate in ("agent", "manual")]
+    delivery = task.get("delivery") if isinstance(task.get("delivery"), dict) else {}
+    stages = [(stage, delivery[stage]) for stage in ("dev", "release", "production") if isinstance(delivery.get(stage), dict)]
+    if stages:
+        lines += ["", "## Delivery", ""] + [f"- {stage.title()}: {str(d.get('evidence') or '').strip()}"
+                                           + (f" ({d['at']})" if d.get("at") else "") for stage, d in stages]
+    if task.get("notes"):
+        lines += ["", "## Notes"]
+        for note in task["notes"]:
+            lines += ["", f"### {note.get('at', '')} · {note.get('by', '?')}", "", str(note.get("text") or "").strip()]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def tasks_index_markdown(board, tasks):
+    """The README of the mirror: every task by state, newest group order kept, each linking to its own file."""
+    by_state = {}
+    for task in board["tasks"]:
+        by_state.setdefault(view_state(task, tasks), []).append(task)
+    lines = [f"# {board.get('title') or 'Factory'}: tasks", "",
+             "A copy of the Factory board, written by Factory. Do not edit this folder: it is replaced at the next update. "
+             "`kanvas.json` is the board itself, to restore Factory if it is ever lost."]
+    for state in MIRROR_STATES + tuple(s for s in by_state if s not in MIRROR_STATES):
+        rows = by_state.get(state)
+        if not rows:
+            continue
+        lines += ["", f"## {MIRROR_LABELS.get(state, state)}", "", "| Task | Title | Group |", "| --- | --- | --- |"]
+        lines += [f"| [{t['id']}]({mirror_file_name(t['id'])}) | {_cell(t['title'])} | {_cell(t.get('group') or '')} |"
+                  for t in rows]
+    return "\n".join(lines) + "\n"
+
+
+def tasks_mirror_files(board, raw):
+    """What the mirror folder holds, as {name: bytes}: the index, one file per task and the board as it is stored."""
+    tasks = task_map(board)
+    files = {"README.md": tasks_index_markdown(board, tasks).encode("utf-8"), "kanvas.json": raw}
+    for task in board["tasks"]:
+        files[mirror_file_name(task["id"])] = task_markdown(board, task, tasks).encode("utf-8")
+    return files
+
+
+def _git_input(path, args, data, env=None):
+    proc = subprocess.run(["git", "-C", path, *args], input=data, capture_output=True, env=env, creationflags=NO_WINDOW)
+    if proc.returncode:
+        message = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+        raise KanvasError(message or f"git {' '.join(args)} failed")
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def tasks_mirror_status_path(config):
+    return os.path.join(config["runs"], "_tasks_mirror.json")
+
+
+def tasks_mirror_status(config):
+    try:
+        with open(tasks_mirror_status_path(config), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+MIRROR_PUSH_ATTEMPTS = 3
+
+
+def _mirror_commit(repo, mirror, files, message, index):
+    """One attempt: the base branch as it is on the remote, with only the mirror folder replaced by `files`, committed
+    and pushed. Returns (commit, changed); refuses with KanvasError, and with "stale" when someone pushed meanwhile."""
+    remote, branch, folder = mirror["remote"], mirror["branch"], mirror["folder"]
+    fetch_repository(repo, remote)
+    try:
+        parent = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}^{{commit}}")
+    except KanvasError:
+        raise KanvasError(f"{remote}/{branch} does not exist: the mirror goes on top of the repository's base")
+    if os.path.exists(index):
+        os.remove(index)
+    env = dict(os.environ, GIT_INDEX_FILE=index, **MIRROR_AUTHOR)
+    _git(repo, "read-tree", parent, env=env)
+    old = [p for p in _git(repo, "ls-files", "-z", "--", f"{folder}/", env=env).split("\0") if p]
+    entries = [f"0 {'0' * 40}\t{p}\n" for p in old]
+    for name in sorted(files):
+        sha = _git_input(repo, ["hash-object", "-w", "--stdin"], files[name], env=env)
+        entries.append(f"100644 {sha}\t{folder}/{name}\n")
+    _git_input(repo, ["update-index", "--add", "--index-info"], "".join(entries).encode("utf-8"), env=env)
+    tree = _git(repo, "write-tree", env=env)
+    if _git(repo, "rev-parse", f"{parent}^{{tree}}") == tree:
+        return parent, False
+    commit = _git_input(repo, ["commit-tree", tree, "-p", parent], message.encode("utf-8"), env=env)
+    publish, token = publisher_environment()
+    try:
+        _git(repo, *_github_options(token), "push", "--quiet", remote, f"{commit}:refs/heads/{branch}", env=publish)
+    except KanvasError as e:
+        if any(w in str(e) for w in ("non-fast-forward", "fetch first", "rejected")):
+            raise KanvasError("stale")
+        raise
+    return commit, True
+
+
+def mirror_tasks(path, config):
+    """Writes the mirror now: reads the board under its lock and commits it in its folder on top of the base branch as it
+    is on the remote, when something changed. If someone pushed meanwhile (a merged pull request), it starts again on top
+    of that. Returns and records {"at", "ok", "commit", "changed", "tasks", "error"}."""
+    mirror = config["tasks_mirror"]
+    if not mirror:
+        raise KanvasError("The tasks mirror is off: set automation.tasks_mirror to true or to an object")
+    repo = config["repositories"][mirror["repository"]]["path"]
+    record = {"at": now_iso(), "ok": False, "commit": "", "changed": False, "tasks": 0, "error": ""}
+    with TASKS_MIRROR_LOCK:
+        index = None
+        try:
+            with locked(path):
+                with open(path, "rb") as f:
+                    raw = f.read()
+            board = parse_board(raw.decode("utf-8"))
+            record["tasks"] = len(board["tasks"])
+            files = tasks_mirror_files(board, raw)
+            fd, index = tempfile.mkstemp(prefix="kanvas-mirror-", suffix=".index")
+            os.close(fd)
+            message = f"Tasks as of {record['at']}: {record['tasks']} tasks"
+            for attempt in range(MIRROR_PUSH_ATTEMPTS):
+                try:
+                    commit, changed = _mirror_commit(repo, mirror, files, message, index)
+                    break
+                except KanvasError as e:
+                    if str(e) != "stale" or attempt == MIRROR_PUSH_ATTEMPTS - 1:
+                        raise KanvasError("someone kept pushing to the base meanwhile" if str(e) == "stale" else str(e))
+            record.update(ok=True, commit=commit[:12], changed=changed)
+        except (OSError, ValueError, KanvasError) as e:
+            record["error"] = _clip(str(e) or type(e).__name__, 500)
+        finally:
+            if index and os.path.exists(index):
+                os.remove(index)
+        status = tasks_mirror_status(config)
+        status["last"] = record
+        if record["ok"]:
+            status["last_ok"] = record
+        os.makedirs(config["runs"], exist_ok=True)
+        write_text_atomic(tasks_mirror_status_path(config), json.dumps(status, indent=2, ensure_ascii=False) + "\n")
+    return record
+
+
 BACKUP_STALE_HOURS = 26
 HEALTH_SPEND_SECONDS = 60
 _HEALTH_SPEND = {}
@@ -1136,6 +1375,12 @@ def board_health(path):
                 info["warnings"].append("no backup has been made yet")
             elif (datetime.now().astimezone() - when).total_seconds() > BACKUP_STALE_HOURS * 3600:
                 info["problems"].append(f"the last good backup is from {ok['at']}, more than {BACKUP_STALE_HOURS} hours ago")
+        if config["tasks_mirror"]:
+            last = tasks_mirror_status(config).get("last") or {}
+            info["tasks_mirror"] = {k: last.get(k) for k in ("at", "commit", "ok")}
+            if last.get("ok") is False:
+                # The board itself is fine: a mirror that cannot be pushed waits for the owner, it breaks nothing.
+                info["warnings"].append("the last tasks mirror failed: " + str(last.get("error") or "unknown error"))
     info["ok"] = not info["problems"]
     return info
 
@@ -2218,6 +2463,10 @@ def refresh_brain(config):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 _git(repo["path"], "worktree", "add", "--quiet", "--detach", target, base)
             _git(target, "clean", "-fdq")
+            mirror = config.get("tasks_mirror")
+            if mirror and mirror["repository"] == CURATOR_REPOSITORY:
+                # The tasks mirror is the owner's copy of the board, not documentation: agents never read it.
+                shutil.rmtree(os.path.join(target, mirror["folder"]), ignore_errors=True)
             commit = _git(target, "rev-parse", "--short", "HEAD")
         except (KanvasError, OSError) as e:
             problems.append(f"could not update the snapshot: {e}")
@@ -5692,7 +5941,7 @@ def cmd_health(args):
         print(json.dumps(info, indent=2, ensure_ascii=False))
     else:
         print(f"{info['board']}: {'ok' if info['ok'] else 'PROBLEMS'}")
-        for key in ("tasks", "running", "spent_today_usd", "daily_budget_usd", "backup"):
+        for key in ("tasks", "running", "spent_today_usd", "daily_budget_usd", "backup", "tasks_mirror"):
             if key in info:
                 print(f"  {key}: {info[key]}")
         for text in info["problems"]:
@@ -5701,6 +5950,22 @@ def cmd_health(args):
             print(f"  warning: {text}")
     if not info["ok"]:
         raise SystemExit(1)
+
+
+def cmd_mirror(args):
+    """Writes the tasks mirror now and says what it pushed."""
+    path = board_path(args)
+    board = load_board(path)
+    config = automation_config(board, path)
+    if config is None or not config["tasks_mirror"]:
+        raise KanvasError("The tasks mirror is off: set automation.tasks_mirror to true or to an object")
+    record = mirror_tasks(path, config)
+    mirror = config["tasks_mirror"]
+    where = f"{mirror['repository']} {mirror['folder']}/ on {mirror['remote']}/{mirror['branch']}"
+    if not record["ok"]:
+        print(f"FAILED to mirror {record['tasks']} tasks to {where}: {record['error']}")
+        raise SystemExit(1)
+    print(f"{'Pushed' if record['changed'] else 'No changes:'} {record['tasks']} tasks to {where} ({record['commit']})")
 
 
 def cmd_backup(args):
@@ -6799,8 +7064,8 @@ class AutomationDispatcher:
         limit = config.get("max_parallel")
         if limit:
             with self.lock:
-                # A backup runs no agent, so it takes no place.
-                if len([t for t in self.active if t[0] != "backup"]) >= limit:
+                # A backup or the tasks mirror runs no agent, so it takes no place.
+                if len([t for t in self.active if t[0] not in ("backup", "mirror")]) >= limit:
                     return True
         return self._budget_spent(config)
 
@@ -6834,6 +7099,7 @@ class AutomationDispatcher:
         self._settle_orphan_stops(path, board)
         self._start_due_jobs(path, config)
         self._start_due_backup(path, config)
+        self._start_due_tasks_mirror(path, config)
         cover, tasks = yolo_cover(board), task_map(board)
         for task in list(board["tasks"]):
             work = task.get("work") if isinstance(task.get("work"), dict) else {}
@@ -6977,6 +7243,32 @@ class AutomationDispatcher:
                     self.active.discard(token)
 
         threading.Thread(target=execute, name="kanvas-backup", daemon=True).start()
+
+    def _start_due_tasks_mirror(self, path, config):
+        """Writes the tasks mirror every `every_hours`, one at a time; like the backup, it takes no place among the runs."""
+        mirror = config["tasks_mirror"]
+        if not mirror:
+            return
+        token = ("mirror", os.path.normcase(os.path.abspath(path)))
+        with self.lock:
+            if token in self.active:
+                return
+        if not job_due({"enabled": True, "at": None, "every_hours": mirror["every_hours"]},
+                       (tasks_mirror_status(config).get("last") or {}).get("at")):
+            return
+        with self.lock:
+            self.active.add(token)
+
+        def execute():
+            try:
+                mirror_tasks(path, config)
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self.active.discard(token)
+
+        threading.Thread(target=execute, name="kanvas-tasks-mirror", daemon=True).start()
 
     def _start_due_jobs(self, path, config):
         """Starts every scheduled job that is due, one run at a time per job, in its own thread."""
@@ -9146,6 +9438,7 @@ def build_parser():
     p.add_argument("action", nargs="?", choices=("now", "list", "verify", "restore"), default="now")
     p.add_argument("archive", nargs="?")
     p.add_argument("--to", help="an empty folder to restore into (never the live board)")
+    add("mirror", cmd_mirror, "write the tasks mirror now: every task as Markdown and the board, in a folder of the brain (automation.tasks_mirror)")
     p = add("bench", cmd_bench, "benchmark a single-shot role (gate, explain) on fixed cases: a local model against Claude")
     p.add_argument("kind", choices=("gate", "explain"))
     p.add_argument("--cases", required=True, help="a JSON list of cases (see bench/ in the Kanvas repository)")
