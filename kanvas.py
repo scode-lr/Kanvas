@@ -1572,10 +1572,17 @@ PROTECTED_BRANCHES = ("dev", "main", "master")
 SECRET_VARS = ("KANVAS_TELEGRAM_TOKEN",)
 
 
+# Set in the environment of every agent Factory runs, so the commands that act for the owner refuse to run inside a run.
+AGENT_RUN_VAR = "KANVAS_AGENT_RUN"
+
+
 def agent_environment():
-    """The environment the agent runs in: Factory's own without GitHub tokens, the bot's token or the SSH agent."""
-    return {k: v for k, v in os.environ.items()
-            if k.upper() not in GITHUB_TOKEN_VARS and k.upper() not in SECRET_VARS and k.upper() != "SSH_AUTH_SOCK"}
+    """The environment the agent runs in: Factory's own without GitHub tokens, the bot's token or the SSH agent,
+    marked with AGENT_RUN_VAR."""
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in GITHUB_TOKEN_VARS and k.upper() not in SECRET_VARS and k.upper() != "SSH_AUTH_SOCK"}
+    env[AGENT_RUN_VAR] = "1"
+    return env
 
 
 def publisher_environment():
@@ -4628,6 +4635,46 @@ def cmd_submit(args):
 
     t = mutate(path, op)
     print(f"Submitted {t['id']} (-> review). It now needs an independent agent review and manual review.")
+
+
+DEFINITION_FIELDS = ("outcome", "needs", "acceptance", "non_goals", "priority", "repositories", "agent")
+
+
+def cmd_approve(args):
+    """Approve a proposal's product definition for the owner, who delegated it in the conversation (proposed -> todo).
+    Never inside a run Factory started: only an agent the owner talks to acts for them."""
+    if os.environ.get(AGENT_RUN_VAR):
+        raise KanvasError("approve acts for the owner; agents that Factory runs cannot use it")
+    path = board_path(args)
+    reason = read_input(args.message, args.stdin, args.file, "reason")
+    if not reason:
+        raise KanvasError("Say where the owner approved it: -m \"Approved by the owner in the conversation (date)\"")
+    try:
+        with open(args.definition, encoding="utf-8-sig") as f:
+            draft = json.load(f)
+    except (OSError, ValueError) as e:
+        raise KanvasError(f"Cannot read the definition {args.definition}: {e}")
+    if not isinstance(draft, dict):
+        raise KanvasError("The definition must be a JSON object")
+    missing = [k for k in ("outcome", "acceptance", "repositories") if not draft.get(k)]
+    if missing:
+        raise KanvasError(f"The definition lacks {', '.join(missing)}")
+    if not isinstance(draft["repositories"], list):
+        raise KanvasError("repositories must be a list of repository ids")
+
+    def op(board):
+        t = find_task(board, args.id)
+        if t["state"] != "proposed":
+            raise KanvasError(f"{t['id']} is {view_state(t, task_map(board))}; approve takes only a proposed task")
+        who = actor(args)
+        definition = {k: draft[k] for k in DEFINITION_FIELDS if k in draft}
+        t["definition"] = {**definition, "approved": True, "by": who, "at": now_iso(), "via": "CLI, delegated by the owner"}
+        t["state"] = "todo"
+        add_note(t, f"PO/TL product definition approved for the owner: {reason}", who)
+        return t
+
+    t = mutate(path, op)
+    print(f"Approved the product definition of {t['id']} for the owner (proposed -> todo). It needs a construction plan to start.")
 
 
 def cmd_agent_review(args):
@@ -9376,6 +9423,12 @@ def build_parser():
     p.add_argument("--definition", metavar="PATH", help="JSON with outcome, acceptance, repositories (needed without an approved definition)")
     p.add_argument("-m", "--message", help="summary of what was built and how it was checked")
     text_sources(p, "summary")
+    p = add("approve", cmd_approve, "approve a proposal's product definition for the owner, when they delegated it (proposed -> todo)")
+    p.add_argument("id")
+    p.add_argument("--definition", metavar="PATH", required=True,
+                   help="JSON with outcome, acceptance and repositories; needs, non_goals, priority and agent are optional")
+    p.add_argument("-m", "--message", help="where and when the owner approved it (required)")
+    text_sources(p, "reason")
     p = add("agent-review", cmd_agent_review, "independently approve a reviewed task or request changes")
     p.add_argument("id")
     verdict = p.add_mutually_exclusive_group(required=True)

@@ -217,6 +217,7 @@ You type `kanvas <command>`; `kanvas -h` lists the commands and `kanvas <command
 | `list [STATE or GROUP]` | Tasks by group, optionally filtered |
 | `start ID -m PLAN [--worktree PATH ...]` | To do to doing after the technical Grill me; records the plan and Git snapshots |
 | `finish ID -m SUMMARY` | Doing to review; creates pending agent and manual review gates |
+| `approve ID --definition FILE -m REASON` | Approve a proposal's product definition for the owner, when they said so in the conversation (proposed -> todo); refused inside a run Factory started |
 | `agent-review ID (--approve\|--changes) -m FINDINGS` | Independent implementation/PR review; changes return the task to Doing |
 | `pause ID [-m NOTE]` | Doing back to to do |
 | `note ID TEXT` | Append a note; descriptions stay as the human wrote them |

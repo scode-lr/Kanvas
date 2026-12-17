@@ -4888,6 +4888,45 @@ class SubmitTests(TempBoard):
         self.assertIn("only proposed or to-do", self.fails("submit", "DV-03", "-m", "again"))
 
 
+class ApproveTests(TempBoard):
+    def definition(self, **fields):
+        path = os.path.join(self.dir, "definition.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(fields, f)
+        return path
+
+    def test_the_owner_delegates_the_approval_of_a_definition(self):
+        path = self.definition(outcome="Matches", needs="- Coaches", acceptance="1. It works", non_goals="- Imports",
+                               priority="high", repositories=["api", "front"], agent="complex", extra="ignored")
+        _, out, _ = self.run_cli("approve", "DV-04", "--as", "claude", "--definition", path, "-m", "The owner said yes")
+        self.assertIn("Approved the product definition of DV-04 for the owner (proposed -> todo)", out)
+        t = self.get("DV-04")
+        self.assertEqual(t["state"], "todo")
+        d = t["definition"]
+        self.assertTrue(d["approved"])
+        self.assertEqual((d["by"], d["via"], d["agent"], d["repositories"]), ("claude", "CLI, delegated by the owner", "complex", ["api", "front"]))
+        self.assertNotIn("extra", d)
+        self.assertEqual(t["notes"][-1]["text"], "PO/TL product definition approved for the owner: The owner said yes")
+
+    def test_it_needs_a_reason_a_complete_definition_and_a_proposal(self):
+        path = self.definition(outcome="Matches", acceptance="1. It works", repositories=["front"])
+        before = self.raw()
+        self.assertIn("Say where the owner approved it", self.fails("approve", "DV-04", "--definition", path))
+        self.assertIn("lacks acceptance, repositories",
+                      self.fails("approve", "DV-04", "--definition", self.definition(outcome="Matches"), "-m", "Yes"))
+        self.assertIn("approve takes only a proposed task",
+                      self.fails("approve", "DV-02", "--definition", self.definition(outcome="O", acceptance="A", repositories=["front"]), "-m", "Yes"))
+        self.assertEqual(self.raw(), before)
+
+    def test_agents_that_factory_runs_cannot_approve(self):
+        path = self.definition(outcome="Matches", acceptance="1. It works", repositories=["front"])
+        before = self.raw()
+        out = self.fails("approve", "DV-04", "--definition", path, "-m", "Yes", env={kanvas.AGENT_RUN_VAR: "1"})
+        self.assertIn("agents that Factory runs cannot use it", out)
+        self.assertEqual(self.raw(), before)
+        self.assertEqual(kanvas.agent_environment()[kanvas.AGENT_RUN_VAR], "1")
+
+
 class QuestionTests(TempBoard):
     def test_ask_shows_the_wait_until_the_next_note(self):
         self.run_cli("start", "DV-02", "--as", "claude", "-m", "Plan")
