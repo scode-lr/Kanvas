@@ -1763,6 +1763,21 @@ commits. Do not edit kanvas.json; Factory records your result itself.
 """
 
 
+def fetch_base(repo):
+    """Before a task's worktree is made: fetches the remote its base names (`origin/dev` fetches origin), so a new task
+    starts from the remote's current code and not from whatever the checkout last fetched. A base that names no remote
+    of the repository (`HEAD`, a local branch) is used as it is. A failed fetch stops the run: building on stale code
+    costs a whole run and a review."""
+    base = str(repo.get("base") or "")
+    remote = base.split("/", 1)[0] if "/" in base else ""
+    if not remote or remote not in _git(repo["path"], "remote").split():
+        return
+    try:
+        fetch_repository(repo["path"], remote)
+    except KanvasError as e:
+        raise KanvasError(f"Could not fetch {remote} in {repo['path']} to start from the current {base}: {e}")
+
+
 def prepare_automation_worktrees(task, config):
     selected = task_repository_ids(task)
     if not selected:
@@ -1785,6 +1800,7 @@ def prepare_automation_worktrees(task, config):
             out.append({**repo, "branch": branch, "worktree": target,
                         "commit": _git(target, "rev-parse", "HEAD")})
             continue
+        fetch_base(repo)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         _git(repo["path"], "worktree", "add", "-b", branch, target, repo["base"])
         out.append({**repo, "branch": branch, "worktree": target, "commit": _git(target, "rev-parse", "HEAD")})

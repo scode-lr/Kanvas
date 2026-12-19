@@ -1397,6 +1397,51 @@ class AutomationTests(TempBoard):
         retried = kanvas.prepare_automation_worktrees(kanvas.find_task(board, "DV-02"), config)
         self.assertEqual(retried[0]["worktree"], worktrees[0]["worktree"])
 
+    def git_commit(self, repo, name, text):
+        with open(os.path.join(repo, name), "w", encoding="utf-8") as f:
+            f.write(text)
+        subprocess.run(["git", "-C", repo, "add", name], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.email=test@example.com", "-c", "user.name=Test",
+                        "commit", "-m", name], check=True, capture_output=True)
+        return subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def remote_and_clone(self):
+        origin = os.path.join(self.dir, "origin.git")
+        subprocess.run(["git", "init", "--bare", "-b", "dev", origin], check=True, capture_output=True)
+        seed = os.path.join(self.dir, "seed")
+        subprocess.run(["git", "clone", origin, seed], check=True, capture_output=True)
+        subprocess.run(["git", "-C", seed, "checkout", "-b", "dev"], check=True, capture_output=True)
+        self.git_commit(seed, "README.md", "one\n")
+        subprocess.run(["git", "-C", seed, "push", "origin", "dev"], check=True, capture_output=True)
+        repo = os.path.join(self.dir, "front")
+        subprocess.run(["git", "clone", origin, repo], check=True, capture_output=True)
+        return origin, seed, repo
+
+    def test_a_new_worktree_starts_from_the_remotes_current_base(self):
+        origin, seed, repo = self.remote_and_clone()
+        newer = self.git_commit(seed, "later.md", "pushed after the clone\n")
+        subprocess.run(["git", "-C", seed, "push", "origin", "dev"], check=True, capture_output=True)
+        board = self.automated_board(repo)
+        board["automation"]["repositories"][0]["base"] = "origin/dev"
+        config = kanvas.automation_config(board, self.path)
+        with mock.patch.dict(os.environ, {"KANVAS_GITHUB_TOKEN": ""}):
+            worktrees = kanvas.prepare_automation_worktrees(kanvas.find_task(board, "DV-02"), config)
+        self.assertEqual(worktrees[0]["commit"], newer)
+        self.assertTrue(os.path.isfile(os.path.join(worktrees[0]["worktree"], "later.md")))
+
+    def test_a_failed_fetch_of_the_base_stops_before_the_worktree_exists(self):
+        origin, seed, repo = self.remote_and_clone()
+        subprocess.run(["git", "-C", repo, "remote", "set-url", "origin", os.path.join(self.dir, "missing.git")],
+                       check=True)
+        board = self.automated_board(repo)
+        board["automation"]["repositories"][0]["base"] = "origin/dev"
+        config = kanvas.automation_config(board, self.path)
+        with mock.patch.dict(os.environ, {"KANVAS_GITHUB_TOKEN": ""}), self.assertRaises(kanvas.KanvasError) as caught:
+            kanvas.prepare_automation_worktrees(kanvas.find_task(board, "DV-02"), config)
+        self.assertIn("Could not fetch origin", str(caught.exception))
+        self.assertFalse(os.path.exists(os.path.join(config["worktrees"], "dv-02", "front")))
+
     def test_retry_clears_a_failed_run_for_the_dispatcher(self):
         repo = os.path.join(self.dir, "front")
         os.makedirs(repo)
